@@ -13,7 +13,6 @@ queues:
   - name: interactive
     workers: 8
     policy: priority
-    aging: 0.5
     maxDepth: 500
     maxWait: 30s
   - name: batch
@@ -36,7 +35,7 @@ func TestParse(t *testing.T) {
 	}
 	q := cfg.Queues[0]
 	if q.Name != "interactive" || q.Policy.Name() != "priority" || q.Workers != 8 || q.MaxDepth != 500 ||
-		q.MaxWaitDur != 30*time.Second || !q.Lend || !q.Borrow {
+		q.MaxWaitDur != 30*time.Second || !q.Sharable || !q.Borrow {
 		t.Errorf("interactive = %+v", q)
 	}
 	// Everything but the name is optional: fifo, no workers of its own, no limits.
@@ -61,8 +60,6 @@ func TestParseErrors(t *testing.T) {
 		"unknown field":     {"queues: [{name: q, workers: 1, timeSlice: 2s}]", "timeSlice"},
 		"no queues":         {"persistence: {}", "no queues"},
 		"unknown policy":    {"queues: [{name: q, workers: 1, policy: fair}]", "unknown policy"},
-		"aging on fifo":     {"queues: [{name: q, workers: 1, aging: 1}]", "aging"},
-		"negative aging":    {"queues: [{name: q, workers: 1, policy: priority, aging: -1}]", "aging"},
 		"bad name":          {"queues: [{name: 'a b', workers: 1}]", "name"},
 		"duplicate":         {"queues: [{name: q, workers: 1}, {name: q, workers: 1}]", "twice"},
 		"no workers at all": {"queues: [{name: q}]", "no queue has any workers"},

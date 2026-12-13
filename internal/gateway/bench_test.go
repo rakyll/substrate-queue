@@ -36,7 +36,7 @@ const benchActorCount = 256
 // benchGateway serves a gateway with 64 workers in front of backendURL.
 func benchGateway(b *testing.B, backendURL string) string {
 	b.Helper()
-	policy, err := sched.NewPolicy(sched.PolicyPriority, 0)
+	policy, err := sched.NewPolicy(sched.PolicyPriority)
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -19,7 +19,7 @@ func benchSched(b *testing.B, queues ...QueueConfig) *Scheduler {
 	b.Helper()
 	for i := range queues {
 		if queues[i].Policy == nil {
-			p, err := NewPolicy(PolicyPriority, 0.1)
+			p, err := NewPolicy(PolicyPriority)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func BenchmarkHotActor(b *testing.B) {
 // on a worker stolen from the other queue.
 func BenchmarkWorkStealing(b *testing.B) {
 	s := benchSched(b,
-		QueueConfig{Name: "owner", Workers: 8, Lend: true},
+		QueueConfig{Name: "owner", Workers: 8, Sharable: true},
 		QueueConfig{Name: "guest", Workers: 0, Borrow: true},
 	)
 	runParallel(b, s, "guest", benchActors(1024))

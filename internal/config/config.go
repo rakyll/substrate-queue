@@ -39,10 +39,6 @@ type Queue struct {
 	Workers int `yaml:"workers"`
 	// Policy is "fifo" (the default) or "priority".
 	Policy string `yaml:"policy"`
-	// Aging is the priority a request gains per second queued, so that low
-	// priorities are delayed rather than starved. Priority queues only;
-	// 0 means none.
-	Aging float64 `yaml:"aging"`
 	// MaxDepth caps queued requests; 0 means no cap.
 	MaxDepth int `yaml:"maxDepth"`
 	// MaxWaitDur caps how long a request may stay queued; 0 means no cap.
@@ -97,14 +93,14 @@ func (f *File) Build() (sched.Config, error) {
 		if name == "" {
 			name = sched.PolicyFIFO
 		}
-		policy, err := sched.NewPolicy(name, q.Aging)
+		policy, err := sched.NewPolicy(name)
 		if err != nil {
 			return cfg, fmt.Errorf("config: queue %q: %v", q.Name, err)
 		}
 		cfg.Queues = append(cfg.Queues, sched.QueueConfig{
 			Name:       q.Name,
 			Workers:    q.Workers,
-			Lend:       true,
+			Sharable:   true,
 			Borrow:     true,
 			Policy:     policy,
 			MaxDepth:   q.MaxDepth,

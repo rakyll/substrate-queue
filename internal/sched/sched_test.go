@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"testing"
 	"time"
@@ -93,7 +92,7 @@ func ref(name string) ActorRef { return ActorRef{Atespace: "ns", Name: name} }
 
 func mustPolicy(t *testing.T, name string) Policy {
 	t.Helper()
-	p, err := NewPolicy(name, 0)
+	p, err := NewPolicy(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,58 +260,8 @@ func TestPolicyOrder(t *testing.T) {
 }
 
 func TestNewPolicyErrors(t *testing.T) {
-	for name, tc := range map[string]struct {
-		policy string
-		aging  float64
-	}{
-		"unknown policy":   {"lifo", 0},
-		"aging on fifo":    {"fifo", 1},
-		"negative aging":   {"priority", -1},
-		"non-finite aging": {"priority", math.Inf(1)},
-	} {
-		if _, err := NewPolicy(tc.policy, tc.aging); err == nil {
-			t.Errorf("%s: NewPolicy succeeded", name)
-		}
-	}
-}
-
-// With aging 1/s, a request overtakes one d priorities above it once it has
-// waited d seconds longer, and not before.
-func TestPriorityAging(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		aging     float64
-		lowWaited time.Duration
-		want      []string
-	}{
-		{"no aging: priority always wins", 0, time.Hour, []string{"high", "low"}},
-		{"waited less than the gap", 1, 8 * time.Second, []string{"high", "low"}},
-		{"waited more than the gap", 1, 10 * time.Second, []string{"low", "high"}},
-		{"slower aging needs a longer wait", 0.1, 60 * time.Second, []string{"high", "low"}},
-		{"slower aging, long enough", 0.1, 100 * time.Second, []string{"low", "high"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			policy, err := NewPolicy("priority", tc.aging)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lc := newFakeLC()
-			s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: policy}}})
-			blocker, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker"), Priority: 9})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// "low" (priority 0) has already been waiting; "high" (priority 9)
-			// arrives now. Enqueued backdates a request, as recovery does.
-			out := make(chan result, 2)
-			now := time.Now()
-			submit(t, s, "q", Spec{Actor: ref("low"), Priority: 0, Enqueued: now.Add(-tc.lowWaited)}, "low", out)
-			submit(t, s, "q", Spec{Actor: ref("high"), Priority: 9, Enqueued: now}, "high", out)
-			blocker.Release()
-			if got := serveInOrder(t, out, 2); !equal(got, tc.want) {
-				t.Errorf("order = %v, want %v", got, tc.want)
-			}
-		})
+	if _, err := NewPolicy("lifo"); err == nil {
+		t.Error("NewPolicy succeeded for an unknown policy")
 	}
 }
 
@@ -418,7 +367,7 @@ func TestTimeSliceDurExpires(t *testing.T) {
 func TestWorkStealing(t *testing.T) {
 	lc := newFakeLC()
 	s := newSched(t, lc, Config{Queues: []QueueConfig{
-		{Name: "owner", Workers: 1, Lend: true},
+		{Name: "owner", Workers: 1, Sharable: true},
 		{Name: "guest", Workers: 0, Borrow: true},
 	}})
 
@@ -441,13 +390,13 @@ func TestWorkStealing(t *testing.T) {
 
 func TestNoStealingWithoutConsent(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		lend, borrow bool
-	}{{"owner does not lend", false, true}, {"guest does not borrow", true, false}} {
+		name             string
+		sharable, borrow bool
+	}{{"owner is not sharable", false, true}, {"guest does not borrow", true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			lc := newFakeLC()
 			s := newSched(t, lc, Config{Queues: []QueueConfig{
-				{Name: "owner", Workers: 1, Lend: tc.lend},
+				{Name: "owner", Workers: 1, Sharable: tc.sharable},
 				{Name: "guest", Workers: 1, Borrow: tc.borrow},
 			}})
 			// Fill guest's own worker, then queue a second guest actor.
@@ -473,7 +422,7 @@ func TestNoStealingWithoutConsent(t *testing.T) {
 func TestOwnerReclaimsLentWorker(t *testing.T) {
 	lc := newFakeLC()
 	s := newSched(t, lc, Config{Queues: []QueueConfig{
-		{Name: "owner", Workers: 1, Lend: true, TimeSliceDur: time.Minute},
+		{Name: "owner", Workers: 1, Sharable: true, TimeSliceDur: time.Minute},
 		{Name: "guest", Workers: 0, Borrow: true, TimeSliceDur: time.Minute},
 	}})
 
@@ -495,7 +444,7 @@ func TestFairnessTick(t *testing.T) {
 	s := newSched(t, lc, Config{
 		FairnessTick: 3,
 		Queues: []QueueConfig{
-			{Name: "owner", Workers: 1, Lend: true},
+			{Name: "owner", Workers: 1, Sharable: true},
 			{Name: "guest", Workers: 0, Borrow: true},
 		},
 	})
@@ -888,8 +837,8 @@ func TestStress(t *testing.T) {
 		CapacityBackoffMin: time.Millisecond,
 		CapacityBackoffMax: 5 * time.Millisecond,
 		Queues: []QueueConfig{
-			{Name: "a", Workers: 4, Lend: true, Borrow: true, Policy: mustPolicy(t, "priority")},
-			{Name: "b", Workers: 4, Lend: true, Borrow: true, Policy: mustPolicy(t, "fifo"), Concurrency: 2, TimeSliceDur: time.Millisecond},
+			{Name: "a", Workers: 4, Sharable: true, Borrow: true, Policy: mustPolicy(t, "priority")},
+			{Name: "b", Workers: 4, Sharable: true, Borrow: true, Policy: mustPolicy(t, "fifo"), Concurrency: 2, TimeSliceDur: time.Millisecond},
 			{Name: "c", Workers: 0, Borrow: true, Policy: mustPolicy(t, "fifo"), IdleWaitDur: time.Millisecond},
 		},
 	})

@@ -38,6 +38,9 @@ Two similar words mean different things here. A **worker** is atequeue's: a
 scheduling loop that keeps one actor resumed at a time. A **worker pod** is
 Substrate's: the Kubernetes pod an actor runs in while resumed.
 
+[`docs/index.html`](docs/index.html) is a simulator of this scheduler that runs
+in a browser: open the file and pick a scenario.
+
 A worker runs a loop: take the best-ranked actor, resume it, hand out its
 requests, release it, repeat. Requests are ranked individually, and an actor
 ranks as its best request.
@@ -69,12 +72,8 @@ Each queue has one ordering policy.
 | `fifo` (default) | arrival order |
 | `priority` | highest `ate-queue-priority` first, arrival order within a priority |
 
-Strict priority starves: under a steady stream of high-priority requests, a
-low-priority one waits until `maxWait` and gets a 504. `aging` prevents that.
-It is the priority a request gains per second queued, so a request overtakes
-one *d* priorities above it once it has waited *d* / `aging` seconds longer.
-With `aging: 0.1`, a priority-0 request passes a fresh priority-9 one after 90
-seconds. Aging survives a restart: recovered requests keep their arrival time.
+Priority is strict: under a steady stream of high-priority requests, a
+low-priority one waits until `maxWait` and gets a 504.
 
 Adding one means implementing `sched.Policy` (a name and a rank function) and
 listing it in `sched.NewPolicy`.
@@ -251,7 +250,6 @@ queues:                # the first queue is the default
   - name: interactive
     workers: 8         # actors this queue keeps resumed at once (default 0: borrow only)
     policy: priority   # fifo (default) or priority
-    aging: 0.1         # priority queues: priority gained per second queued (default 0: none)
     maxDepth: 1000     # requests queued before new ones get 429 (default 0: no limit)
     maxWait: 30s       # time queued before a request gets 504 (default 0: no limit)
 ```

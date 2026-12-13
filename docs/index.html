@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atequeue simulator</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f6f6f6;
+  --surface: #ffffff;
+  --sunken: #f1f1f1;
+  --line: #dcdcdc;
+  --text: #191919;
+  --text-2: #666666;
+  --s1: #257de0;
+  --s2: #f47230;
+  --s3: #00b894;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111111;
+    --surface: #191919;
+    --sunken: #242424;
+    --line: #383838;
+    --text: #efefef;
+    --text-2: #9c9c9c;
+    --s1: #338ced;
+    --s2: #e76624;
+    --s3: #00a888;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1000px; margin: 0 auto; padding: 14px 16px 24px; }
+h1 { font-size: 17px; margin: 0; }
+h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--text-2); margin: 14px 0 6px; }
+p { margin: 0 0 10px; }
+.lede { color: var(--text-2); max-width: 78ch; }
+code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+button, select, input { font: inherit; color: inherit; }
+button {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+  padding: 2px 9px; cursor: pointer;
+}
+button:hover { border-color: var(--text-2); }
+button[aria-pressed="true"] { background: var(--text); color: var(--surface); border-color: var(--text); }
+.bar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin: 8px 0; font-size: 13px; }
+.bar label { display: inline-flex; gap: 6px; align-items: center; color: var(--text-2); margin-left: 8px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+#about { margin: 10px 0 14px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
+.row { display: flex; align-items: center; gap: 6px; }
+.empty { color: var(--text-2); }
+#about { margin: 6px 0 8px; color: var(--text-2); max-width: 100ch; }
+#queues { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; }
+.lane { display: grid; grid-template-columns: 170px minmax(0, 1fr) 16px 300px; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.lane.head { border-top: 0; padding: 6px 0 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--text-2); }
+.lane.head .wait { min-height: 0; }
+.q .name { font-weight: 600; }
+.q button { margin-left: auto; padding: 1px 7px; font-size: 12px; }
+.q .sum { color: var(--text-2); font-size: 12px; margin-left: 16px; }
+.wait { display: flex; flex-direction: row-reverse; justify-content: flex-start; align-items: center; gap: 5px; overflow: hidden; min-height: 26px; }
+.arrow { color: var(--text-2); text-align: center; }
+.wk { display: flex; flex-direction: column; gap: 4px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; flex: none; background: var(--sunken); border-radius: 5px; padding: 2px 6px 2px 0; cursor: pointer; font-size: 13px; }
+.chip i { width: 4px; align-self: stretch; border-radius: 5px 0 0 5px; }
+.chip .nm { font-weight: 600; }
+.req { display: inline-block; min-width: 16px; height: 16px; line-height: 14px; text-align: center; border: 1px solid var(--text-2); border-radius: 3px; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.worker { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; height: 30px; overflow: hidden; }
+.worker.idle { border-style: dashed; font-size: 12.5px; }
+.tag { font-size: 11.5px; color: var(--text-2); white-space: nowrap; margin-left: auto; }
+.steps { display: flex; gap: 3px; flex: none; }
+.track { display: block; width: 22px; height: 4px; border-radius: 2px; background: var(--sunken); overflow: hidden; }
+.track b { display: block; height: 100%; }
+.gate { flex: none; font-size: 12px; color: var(--text-2); margin-right: auto; }
+.gate .ico { color: var(--warning); }
+#log { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; height: 54px; overflow: hidden; margin: 8px 2px 0; white-space: pre; display: flex; flex-direction: column; justify-content: flex-end; }
+#log .t { color: var(--text-2); }
+.legend { color: var(--text-2); font-size: 12px; margin: 6px 2px 0; }
+@media (max-width: 700px) { .lane { grid-template-columns: 1fr; } .arrow { display: none; } .wait { flex-direction: row; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="bar" style="margin-top:0">
+    <h1>atequeue simulator</h1>
+    <div class="bar" id="presets" role="group" aria-label="Scenario" style="margin:0 0 0 10px"></div>
+  </div>
+  <p id="about"></p>
+
+  <div class="bar">
+    <button id="play">Pause</button>
+    <button id="reset">Restart</button>
+    <label>Speed <input type="range" id="speed" min="-2" max="3" step="0.5" value="0"> <span id="speedv">1×</span></label>
+    <span style="margin-left:auto;color:var(--text-2)">Substrate worker pods in use: <span id="pods"></span> · t = <span id="clock">0.0</span>s</span>
+  </div>
+
+  <div id="queues"></div>
+  <div id="log" aria-live="off"></div>
+  <p class="legend">
+    Each box on an actor is one request; a number is its priority (0–9). The actor nearest the arrow goes next.
+    Click an actor to send it another request.
+  </p>
+</main>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Model. Mirrors internal/sched: one run queue per queue, shared by its
+// workers; idle workers take from other queues; a capacity gate with backoff.
+// ---------------------------------------------------------------------------
+
+const FAIRNESS_TICK = 61;
+const BACKOFF_MIN = 50, BACKOFF_MAX = 1000;
+const REFUSE_MS = 40; // how long a refused resume takes to come back
+const NAMES = [
+  ['ada', 'bo', 'cy', 'dee', 'eli', 'fay', 'gus', 'hal', 'ike', 'jan', 'kit', 'lee'],
+  ['ivy', 'jo', 'kai', 'lu', 'max', 'nia', 'oz', 'pam', 'ray', 'sue', 'ty', 'val'],
+];
+
+let S = null;
+
+function newSim(preset) {
+  const s = {
+    now: 0, seq: 0, preset,
+    pool: { size: preset.pool, used: 0 },
+    lat: { resume: 300, work: 400, suspend: 200 },
+    queues: [], actors: new Map(), log: [],
+    script: (preset.script || []).slice().sort((a, b) => a.at - b.at), scriptPos: 0,
+  };
+  preset.queues.forEach((c, i) => {
+    const q = {
+      idx: i, name: c.name,
+      cfg: Object.assign({ workers: 0, policy: 'fifo', maxDepth: 0, rate: 0, actors: 4 }, c),
+      runq: [], depth: 0, workers: [], nextId: 1, nextArrival: Infinity,
+      gate: { tripped: false, probing: false, until: 0, backoff: 0 },
+      stats: { served: 0, rejected: 0, expired: 0, resumes: 0, suspends: 0, borrows: 0, yields: 0, blocks: 0, granted: 0, waitSum: 0, waitMax: 0 },
+    };
+    for (let k = 0; k < q.cfg.workers; k++) addWorker(q);
+    s.queues.push(q);
+  });
+  S = s;
+  for (const q of s.queues) scheduleArrival(q);
+  return s;
+}
+
+function addWorker(q) {
+  q.workers.push({ q, id: q.nextId++, tick: 0, cur: null, phase: 'idle', start: 0, until: 0, probe: false, fail: false, pod: false, req: null, retire: false });
+}
+
+function scheduleArrival(q) {
+  q.nextArrival = q.cfg.rate > 0 ? S.now + -Math.log(1 - Math.random()) / q.cfg.rate * 1000 : Infinity;
+}
+
+function logEvent(q, text) {
+  S.log.push({ t: S.now, q: q ? q.idx : -1, text });
+  if (S.log.length > 200) S.log.splice(0, S.log.length - 200);
+}
+
+// rank orders requests within a queue: lower is served first.
+function rank(q, r) {
+  return q.cfg.policy === 'priority' ? -r.prio : 0;
+}
+function before(a, b) { return a.rank < b.rank || (a.rank === b.rank && a.seq < b.seq); }
+function head(a) {
+  let best = null;
+  for (const r of a.pending) if (!best || before(r, best)) best = r;
+  return best;
+}
+function sortedRunq(q) {
+  return q.runq.slice().sort((a, b) => before(head(a), head(b)) ? -1 : 1);
+}
+function submit(q, name, prio, work) {
+  const label = `${name}${q.cfg.policy === 'priority' ? ' (priority ' + prio + ')' : ''}`;
+  if (q.cfg.maxDepth > 0 && q.depth >= q.cfg.maxDepth) {
+    q.stats.rejected++;
+    logEvent(q, `429 queue full: request for ${label} turned away`);
+    return;
+  }
+  const key = q.name + '/' + name;
+  let a = S.actors.get(key);
+  const r = { seq: ++S.seq, prio, enq: S.now, work, rank: 0 };
+  r.rank = rank(q, r);
+  if (!a) {
+    a = { key, name, q, pending: [], state: 'runnable', served: false };
+    S.actors.set(key, a);
+    q.runq.push(a);
+    logEvent(q, `request for ${label} queued`);
+  } else {
+    logEvent(q, `request for ${label} queued behind ${a.state === 'running' ? 'the one it is serving' : 'its others'}`);
+  }
+  a.pending.push(r);
+  q.depth++;
+}
+
+function eligible(q) {
+  const g = q.gate;
+  return q.runq.length > 0 && !g.probing && (!g.tripped || S.now >= g.until);
+}
+
+function shuffled(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// take moves q's best actor onto w and starts resuming it.
+function take(w, q) {
+  const a = sortedRunq(q)[0];
+  q.runq.splice(q.runq.indexOf(a), 1);
+  a.state = 'running';
+  a.served = false;
+  w.cur = a;
+  if (q.gate.tripped) { w.probe = true; q.gate.probing = true; }
+  if (q !== w.q) {
+    q.stats.borrows++;
+    logEvent(q, `${a.name} taken by ${w.q.name}'s idle worker ${w.id}`);
+  }
+  w.phase = 'resuming';
+  w.start = S.now;
+  if (S.pool.used >= S.pool.size) {
+    w.fail = true;
+    w.until = S.now + REFUSE_MS;
+  } else {
+    w.fail = false;
+    w.pod = true;
+    S.pool.used++;
+    w.until = S.now + S.lat.resume;
+  }
+  return a;
+}
+
+function steal(w) {
+  for (const v of shuffled(S.queues)) {
+    if (v !== w.q && eligible(v)) return take(w, v);
+  }
+  return null;
+}
+
+// pick chooses w's next actor: its own queue's best, else another queue's.
+// Every 61st pick looks at the other queues first.
+function pick(w) {
+  w.tick++;
+  if (w.tick % FAIRNESS_TICK === 0) {
+    const a = steal(w);
+    if (a) { logEvent(a.q, `fairness: ${w.q.name}'s worker ${w.id} looked at other queues first`); return a; }
+  }
+  if (eligible(w.q)) return take(w, w.q);
+  return steal(w);
+}
+
+function probeFailed(w, q) {
+  const g = q.gate;
+  if (w.probe) {
+    w.probe = false; g.probing = false;
+    g.backoff = Math.min(g.backoff * 2, BACKOFF_MAX);
+  } else if (!g.tripped) {
+    g.tripped = true;
+    g.backoff = BACKOFF_MIN;
+  } else {
+    return;
+  }
+  g.until = S.now + g.backoff * (1 + Math.random() / 4);
+}
+
+function probeSucceeded(w, q) {
+  if (!w.probe) return;
+  w.probe = false;
+  q.gate = { tripped: false, probing: false, until: 0, backoff: 0 };
+  logEvent(q, 'a worker pod was free again: resumes continue');
+}
+
+// park takes a off w: back into its run queue if it still has requests.
+function park(w, a) {
+  w.cur = null; w.req = null; w.phase = 'idle';
+  if (a.pending.length) {
+    a.state = 'runnable';
+    a.q.runq.push(a);
+  } else {
+    S.actors.delete(a.key);
+  }
+  if (w.retire) {
+    w.q.workers.splice(w.q.workers.indexOf(w), 1);
+    return;
+  }
+  pick(w);
+}
+
+function shouldYield(w, a) {
+  if (!a.pending.length) return false;
+  if (a.q !== w.q && w.q.runq.length > 0) return true;
+  const other = sortedRunq(a.q)[0];
+  return !!other && before(head(other), head(a));
+}
+
+// serveStep hands a its next request, or starts suspending it.
+function serveStep(w) {
+  const a = w.cur, q = a.q;
+  const yielding = a.served && shouldYield(w, a);
+  if (!yielding && a.pending.length) {
+    const r = head(a);
+    a.pending.splice(a.pending.indexOf(r), 1);
+    q.depth--;
+    a.served = true;
+    const wait = S.now - r.enq;
+    q.stats.granted++; q.stats.waitSum += wait; q.stats.waitMax = Math.max(q.stats.waitMax, wait);
+    w.req = r;
+    w.phase = 'serving';
+    w.start = S.now;
+    w.until = S.now + (r.work || S.lat.work * (0.75 + Math.random() / 2));
+    return;
+  }
+  if (yielding) {
+    q.stats.yields++;
+    logEvent(q, a.q !== w.q
+      ? `${a.name} gives ${w.q.name}'s worker back: ${w.q.name} has work`
+      : `${a.name} yields: another actor's request ranks ahead of its next`);
+  }
+  w.phase = 'suspending';
+  w.start = S.now;
+  w.until = S.now + S.lat.suspend;
+}
+
+function complete(w) {
+  const a = w.cur, q = a.q;
+  if (w.phase === 'resuming') {
+    if (w.fail) {
+      q.stats.blocks++;
+      const tripped = q.gate.tripped;
+      probeFailed(w, q);
+      if (!tripped) logEvent(q, `no free worker pod for ${a.name}: resumes held back, retrying with backoff`);
+      park(w, a);
+    } else {
+      q.stats.resumes++;
+      logEvent(q, `resumed ${a.name}`);
+      probeSucceeded(w, q);
+      serveStep(w);
+    }
+  } else if (w.phase === 'serving') {
+    q.stats.served++;
+    w.req = null;
+    serveStep(w);
+  } else if (w.phase === 'suspending') {
+    S.pool.used--;
+    w.pod = false;
+    q.stats.suspends++;
+    logEvent(q, `suspended ${a.name}`);
+    park(w, a);
+  }
+}
+
+// dispatch finds idle workers for waiting work: a queue's own worker first,
+// then any other queue's.
+function dispatch() {
+  for (let guard = 0; guard < 100; guard++) {
+    let progress = false;
+    for (const q of shuffled(S.queues)) {
+      if (!eligible(q)) continue;
+      let w = q.workers.find(x => x.phase === 'idle' && !x.retire);
+      if (!w) {
+        for (const t of shuffled(S.queues)) {
+          if (t === q) continue;
+          w = t.workers.find(x => x.phase === 'idle' && !x.retire);
+          if (w) break;
+        }
+      }
+      if (w && pick(w)) progress = true;
+    }
+    if (!progress) return;
+  }
+}
+
+function nextEventTime() {
+  let t = Infinity;
+  if (S.scriptPos < S.script.length) t = Math.min(t, S.script[S.scriptPos].at);
+  for (const q of S.queues) {
+    t = Math.min(t, q.nextArrival);
+    for (const w of q.workers) if (w.phase !== 'idle') t = Math.min(t, w.until);
+    if (q.gate.tripped && !q.gate.probing && q.gate.until > S.now) t = Math.min(t, q.gate.until);
+  }
+  return t;
+}
+
+function processNow() {
+  while (S.scriptPos < S.script.length && S.script[S.scriptPos].at <= S.now) {
+    const e = S.script[S.scriptPos++];
+    submit(S.queues[e.q || 0], e.actor, e.prio || 0, e.work);
+  }
+  for (const q of S.queues) {
+    while (q.nextArrival <= S.now) {
+      const name = NAMES[q.idx][Math.floor(Math.random() * q.cfg.actors)];
+      submit(q, name, Math.floor(Math.random() * 10));
+      scheduleArrival(q);
+    }
+  }
+  for (const q of S.queues) {
+    for (const w of q.workers.slice()) {
+      if (w.phase !== 'idle' && w.until <= S.now) complete(w);
+    }
+  }
+  dispatch();
+}
+
+function advance(to) {
+  for (let guard = 0; guard < 5000; guard++) {
+    const t = nextEventTime();
+    if (t > to) break;
+    S.now = Math.max(S.now, t);
+    processNow();
+  }
+  S.now = Math.max(S.now, to);
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios.
+// ---------------------------------------------------------------------------
+
+const PRESETS = [
+  {
+    id: 'priority', label: '1. Priority', pool: 3,
+    about: 'More requests arrive than three workers can serve. The highest priority waiting always goes next, so low priorities pile up at the back.',
+    queues: [{ name: 'main', workers: 3, policy: 'priority', maxDepth: 30, rate: 5, actors: 12 }],
+  },
+  {
+    id: 'batch', label: '2. One resume, many requests', pool: 3,
+    about: 'A few actors get many requests each. Requests that arrive for an actor that is already resumed are delivered on the same activation, one at a time, so they cost no extra resume.',
+    queues: [{ name: 'main', workers: 3, policy: 'fifo', maxDepth: 30, rate: 5, actors: 4 }],
+  },
+  {
+    id: 'steal', label: '3. Borrowed workers', pool: 3,
+    about: '<code>guest</code> has no workers of its own. Its actors run on <code>main</code>\'s three workers whenever those are idle, and give them back when <code>main</code> has work again.',
+    queues: [
+      { name: 'main', workers: 3, policy: 'fifo', maxDepth: 30, rate: 1.5, actors: 12 },
+      { name: 'guest', workers: 0, policy: 'fifo', maxDepth: 30, rate: 2.5, actors: 12 },
+    ],
+  },
+  {
+    id: 'capacity', label: '4. No free worker pod', pool: 2,
+    about: 'Three workers, but Substrate has only two worker pods. When a resume is refused, the queue waits and retries one resume at a time. Queued requests keep their place.',
+    queues: [{ name: 'main', workers: 3, policy: 'fifo', maxDepth: 30, rate: 5, actors: 12 }],
+  },
+];
+
+// ---------------------------------------------------------------------------
+// View.
+// ---------------------------------------------------------------------------
+
+if (typeof document !== 'undefined') (function () {
+  const $ = id => document.getElementById(id);
+  const color = i => `var(--s${i + 1})`;
+  const secs = ms => (ms / 1000).toFixed(1) + 's';
+  let playing = true, speed = 1, preset = PRESETS[0], last = null;
+
+  function reqBox(q, r) {
+    const p = q.cfg.policy === 'priority';
+    return `<span class="req" title="${p ? 'priority ' + r.prio + ', ' : ''}queued ${secs(S.now - r.enq)}">${p ? r.prio : '·'}</span>`;
+  }
+
+  function chip(a, opts) {
+    const q = a.q;
+    const reqs = a.pending.slice().sort((x, y) => before(x, y) ? -1 : 1);
+    return `<span class="chip" data-q="${q.idx}" data-actor="${a.name}" title="Click to send ${a.name} another request">` +
+      `<i style="background:${color(q.idx)}"></i><span class="nm">${a.name}</span>` +
+      (opts && opts.inflight ? `<span class="req" style="border-style:dashed" title="being served">${q.cfg.policy === 'priority' ? opts.inflight.prio : '·'}</span>` : '') +
+      reqs.map(r => reqBox(q, r)).join('') +
+      `</span>`;
+  }
+
+  const STEPS = ['resuming', 'serving', 'suspending'];
+  const STEP_LABEL = { resuming: 'resume', serving: 'deliver', suspending: 'suspend' };
+
+  function build() {
+    newSim(preset);
+    last = null;
+    for (const b of $('presets').children) b.setAttribute('aria-pressed', b.dataset.id === preset.id);
+    $('about').innerHTML = preset.about;
+    $('queues').innerHTML = `<div class="lane head"><span>Queue</span><span class="wait">Waiting</span><span></span><span class="wk">Workers</span></div>` +
+      S.queues.map(q => `
+      <div class="lane" data-q="${q.idx}">
+        <div class="q">
+          <div class="row"><span class="swatch" style="background:${color(q.idx)}"></span><span class="name">${q.name}</span><button data-send title="Send a request to this queue">+ request</button></div>
+          <div class="sum">${q.cfg.policy === 'priority' ? 'by priority' : 'first in, first out'}</div>
+        </div>
+        <div class="wait" id="runq${q.idx}"></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="wk" id="workers${q.idx}"></div>
+      </div>`).join('');
+    render();
+  }
+
+  function render() {
+    $('clock').textContent = (S.now / 1000).toFixed(1);
+    $('pods').textContent = `${S.pool.used} of ${S.pool.size}`;
+    for (const q of S.queues) {
+      const rq = sortedRunq(q);
+      $('runq' + q.idx).innerHTML = rq.map(a => chip(a)).join('') +
+        (q.gate.tripped ? `<span class="gate"><span class="ico" aria-hidden="true">▲</span> no free worker pod, retrying</span>` : '');
+
+      $('workers' + q.idx).innerHTML = q.workers.length ? q.workers.map(w => {
+        if (w.phase === 'idle') return `<div class="worker idle"><span class="empty">idle</span></div>`;
+        const a = w.cur;
+        const frac = Math.max(0, Math.min(1, (S.now - w.start) / Math.max(1, w.until - w.start)));
+        const at = STEPS.indexOf(w.phase);
+        const steps = STEPS.map((p, i) => {
+          const fill = w.fail ? 0 : i < at ? 1 : i === at ? frac : 0;
+          return `<span class="track" title="${STEP_LABEL[p]}"><b style="width:${(fill * 100).toFixed(1)}%;background:${color(a.q.idx)}"></b></span>`;
+        }).join('');
+        const label = w.fail ? 'no free pod' : STEP_LABEL[w.phase] + (a.q !== q ? ` (from ${a.q.name})` : '');
+        return `<div class="worker">${chip(a, { inflight: w.req })}<span class="tag">${label}</span><span class="steps">${steps}</span></div>`;
+      }).join('') : '<span class="empty">none: uses idle workers of other queues</span>';
+    }
+
+    const lg = $('log');
+    const key = S.log.length + ':' + (S.log.length ? S.log[S.log.length - 1].t : 0);
+    if (lg.dataset.n !== key) {
+      lg.dataset.n = key;
+      lg.innerHTML = S.log.slice(-3).map(e => `<div><span class="t">${(e.t / 1000).toFixed(1).padStart(5)}s</span> ${e.text}</div>`).join('');
+    }
+  }
+
+  function frame(ts) {
+    if (last !== null && playing) advance(S.now + Math.min(100, ts - last) * speed);
+    last = ts;
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // act applies a change at the current time and lets idle workers react.
+  function act(fn) { fn(); dispatch(); render(); }
+
+  $('presets').innerHTML = PRESETS.map(p => `<button data-id="${p.id}">${p.label}</button>`).join('');
+  $('presets').addEventListener('click', e => {
+    const p = PRESETS.find(x => x.id === e.target.dataset.id);
+    if (p) { preset = p; history.replaceState(null, '', '#' + p.id); build(); }
+  });
+  $('play').addEventListener('click', () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; });
+  $('reset').addEventListener('click', build);
+  $('speed').addEventListener('input', e => { speed = Math.pow(2, +e.target.value); $('speedv').textContent = (speed >= 1 ? speed.toFixed(speed % 1 ? 1 : 0) : speed.toFixed(2)) + '×'; });
+  // pointerdown rather than click: the chips are redrawn every frame.
+  document.addEventListener('pointerdown', e => {
+    const c = e.target.closest('.chip');
+    if (!c) return;
+    const q = S.queues[+c.dataset.q];
+    act(() => submit(q, c.dataset.actor, Math.floor(Math.random() * 10)));
+  });
+  $('queues').addEventListener('click', e => {
+    if (e.target.dataset.send === undefined) return;
+    const q = S.queues[+e.target.closest('.lane').dataset.q];
+    const name = NAMES[q.idx][Math.floor(Math.random() * q.cfg.actors)];
+    act(() => submit(q, name, Math.floor(Math.random() * 10)));
+  });
+
+  // #<scenario> opens a scenario; #<scenario>@<seconds> opens it that far in.
+  const [hid, hsecs] = location.hash.slice(1).split('@');
+  preset = PRESETS.find(x => x.id === hid) || preset;
+  build();
+  if (+hsecs > 0) advance(Math.min(600, +hsecs) * 1000);
+  requestAnimationFrame(frame);
+})();
+
+if (typeof module !== 'undefined') module.exports = { PRESETS, newSim, advance, submit, dispatch, get S() { return S; } };
+</script>
+</body>
+</html>

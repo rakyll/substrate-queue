@@ -135,7 +135,7 @@ func start(t *testing.T, w *world, st store.Store, mutate func(*config.File)) *e
 	}
 	// Keep side's idle worker from stealing main's queued work, so that tests
 	// can watch requests wait.
-	cfg.Queues[1].Lend = false
+	cfg.Queues[1].Sharable = false
 	log := slog.New(slog.DiscardHandler)
 	s, err := sched.New(cfg, w, log)
 	if err != nil {

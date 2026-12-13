@@ -180,7 +180,7 @@ func normalize(cfg Config) (Config, error) {
 		}
 		seen[qc.Name] = true
 		totalWorkers += qc.Workers
-		if qc.Workers > 0 && qc.Lend {
+		if qc.Workers > 0 && qc.Sharable {
 			lenders++
 		}
 	}
@@ -518,7 +518,7 @@ func (s *Scheduler) lendersLocked(q *queue) []*queue {
 	}
 	var out []*queue
 	for _, t := range s.queues {
-		if t != q && t.cfg.Lend && len(t.workers) > 0 {
+		if t != q && t.cfg.Sharable && len(t.workers) > 0 {
 			out = append(out, t)
 		}
 	}
@@ -591,8 +591,8 @@ func (s *Scheduler) stealLocked(p *worker) *actor {
 // Every FairnessTick-th pick steals first.
 func (s *Scheduler) pickLocked(p *worker) *actor {
 	p.tick++
-	lend := p.q.cfg.Lend
-	if lend && p.tick%s.cfg.FairnessTick == 0 {
+	sharable := p.q.cfg.Sharable
+	if sharable && p.tick%s.cfg.FairnessTick == 0 {
 		if a := s.stealLocked(p); a != nil {
 			return a
 		}
@@ -600,7 +600,7 @@ func (s *Scheduler) pickLocked(p *worker) *actor {
 	if s.eligibleLocked(p.q) {
 		return s.takeLocked(p, p.q)
 	}
-	if lend {
+	if sharable {
 		return s.stealLocked(p)
 	}
 	return nil
@@ -613,7 +613,7 @@ func (s *Scheduler) workWaitingLocked(p *worker) bool {
 	if p.q.runq.len() > 0 {
 		return true
 	}
-	if !p.q.cfg.Lend {
+	if !p.q.cfg.Sharable {
 		return false
 	}
 	for _, v := range s.queues {

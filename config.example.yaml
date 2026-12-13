@@ -9,7 +9,6 @@ queues:
   - name: interactive
     workers: 8         # actors this queue keeps resumed at once
     policy: priority   # highest "ate-queue-priority" (0-9) first
-    aging: 0.1         # priority gained per second queued; 0 = none
     maxDepth: 1000     # requests queued before new ones get 429; 0 = no limit
     maxWait: 30s       # time queued before a request gets 504; 0 = no limit
 

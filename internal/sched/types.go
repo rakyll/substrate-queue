@@ -104,8 +104,8 @@ type QueueConfig struct {
 	// Workers is how many actors the queue may keep resumed on its own account.
 	// A queue with no workers runs only on workers it borrows.
 	Workers int
-	// Lend lets the queue's idle workers run other queues' actors.
-	Lend bool
+	// Sharable lets the queue's idle workers run other queues' actors.
+	Sharable bool
 	// Borrow lets other queues' idle workers run this queue's actors.
 	Borrow bool
 	// Policy ranks the queue's requests.
