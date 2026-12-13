@@ -1,13 +1,16 @@
 // Package sched schedules requests onto Substrate actors.
 //
-// The design borrows from the Go runtime scheduler. An actor with pending
-// requests is the runnable unit (a G). A worker is the right to keep one actor
-// resumed (a P): it takes the best-ranked actor off a run queue, resumes it,
-// delivers its requests and releases it again. Each queue owns a fixed number
-// of workers and a run queue ordered by its policy; a worker whose queue is empty
-// steals from another queue, in random victim order, and gives the actor up
-// as soon as its own queue has work. Every FairnessTick-th pick a worker steals
+// An actor with pending requests is the runnable unit. A worker is the right
+// to keep one actor resumed: it takes the best-ranked actor off a run queue,
+// resumes it, delivers its requests and releases it again. Each queue owns a
+// fixed number of workers and one run queue, shared by those workers and
+// ordered by the queue's policy. A worker whose queue is empty steals the best
+// actor of another queue, in random victim order, and gives the actor up as
+// soon as its own queue has work. Every FairnessTick-th pick a worker steals
 // first, so a queue that only ever borrows is not starved by a busy lender.
+//
+// Workers have no queue of their own, and stealing takes one actor at a time,
+// always the victim queue's best. A shared run queue keeps policy order exact.
 package sched
 
 import (
@@ -130,8 +133,7 @@ type QueueConfig struct {
 type Config struct {
 	Queues []QueueConfig
 	// FairnessTick makes every n-th pick of a lending worker steal before it
-	// looks at its own queue. Defaults to 61, the Go scheduler's figure for
-	// how often a P checks the global run queue ahead of its own.
+	// looks at its own queue. Defaults to 61.
 	FairnessTick int
 	// ResumeRetryBudget bounds retries of a resume failing with ErrRetry.
 	ResumeRetryBudget time.Duration

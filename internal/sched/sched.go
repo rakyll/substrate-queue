@@ -567,8 +567,7 @@ func (s *Scheduler) takeLocked(p *worker, q *queue) *actor {
 	if q != p.q {
 		q.stats.Borrows++
 	}
-	// Like the runtime's wakep: whoever finds work passes the word on while
-	// there is more.
+	// Whoever finds work passes the word on while there is more.
 	s.wakeLocked(q)
 	return a
 }

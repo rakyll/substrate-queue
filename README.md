@@ -25,16 +25,14 @@ client ──HTTP──▶ atequeue ──HTTP──▶ atenet-router ──▶ 
 
 ## How it schedules
 
-The scheduler is modeled on the Go runtime's work-stealing scheduler.
+Each queue has one run queue, shared by all of its workers and ordered by the
+queue's policy, and a fixed number of workers. A worker whose queue is empty
+takes work from another queue.
 
-| Go runtime | atequeue |
-| --- | --- |
-| goroutine (G) | an **actor** with queued requests: the unit that gets scheduled |
-| processor (P) | a **worker**: the right to keep one actor resumed |
-| local run queue | a **queue**'s run queue, ordered by the queue's policy |
-| work stealing | a worker whose queue is empty runs another queue's best actor |
-| global queue checked every 61st tick | every 61st pick, a worker steals *before* looking at its own queue |
-| preemption | an actor gives up its worker when another actor's request outranks its next one |
+Workers have no queue of their own, and stealing takes one actor at a time,
+always the victim queue's best. That keeps policy order exact. Scheduling
+costs microseconds and resuming an actor costs far more, so the shared queue
+is not the bottleneck.
 
 Two similar words mean different things here. A **worker** is atequeue's: a
 scheduling loop that keeps one actor resumed at a time. A **worker pod** is
@@ -84,7 +82,7 @@ listing it in `sched.NewPolicy`.
 ## Try it locally
 
 `cmd/fakesubstrate` stands in for ate-api and the router, with a Substrate worker pool
-of fixed size.
+of fixed size. `./demo.sh` runs a guided tour against it; by hand:
 
 ```sh
 go build -o bin/ ./cmd/...
