@@ -60,21 +60,34 @@ button[aria-pressed="true"] { background: var(--text); color: var(--surface); bo
 .row { display: flex; align-items: center; gap: 6px; }
 .empty { color: var(--text-2); }
 #about { margin: 6px 0 8px; color: var(--text-2); max-width: 100ch; }
-#queues { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; }
+#queues { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; }
+#fx { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 8px; }
+#pods { letter-spacing: 2px; color: var(--text); }
+.ghost { position: absolute; inset: 0; }
+.ghost.out { animation: out .45s ease-out forwards; }
+.ghost.bounce { animation: bounce .7s ease-out forwards; }
+@keyframes out { to { opacity: 0; transform: translateX(26px); } }
+@keyframes bounce { 0% { opacity: 0; transform: translateX(-30px); } 25% { opacity: 1; transform: translateX(0); } 45% { transform: translateX(-10px); } 100% { opacity: 0; transform: translate(-34px, 10px); } }
+.chip.rej { cursor: default; padding-right: 7px; font-size: 12px; color: var(--text-2); }
+.chip.rej i { background: var(--critical); }
+.chip.rej .nm { color: var(--text); margin-right: 2px; }
+.more { font-size: 11px; color: var(--text-2); }
+.req.now { border-width: 2px; line-height: 12px; }
+.worker.busy { border-color: color-mix(in srgb, var(--c) 45%, var(--line)); }
 .lane { display: grid; grid-template-columns: 170px minmax(0, 1fr) 16px 300px; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
 .lane.head { border-top: 0; padding: 6px 0 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--text-2); }
 .lane.head .wait { min-height: 0; }
 .q .name { font-weight: 600; }
 .q button { margin-left: auto; padding: 1px 7px; font-size: 12px; }
 .q .sum { color: var(--text-2); font-size: 12px; margin-left: 16px; }
-.wait { display: flex; flex-direction: row-reverse; justify-content: flex-start; align-items: center; gap: 5px; overflow: hidden; min-height: 26px; }
+.wait { display: flex; flex-direction: row-reverse; justify-content: flex-start; align-items: center; gap: 5px; min-height: 26px; clip-path: inset(-60px -400px -60px 0); }
 .arrow { color: var(--text-2); text-align: center; }
 .wk { display: flex; flex-direction: column; gap: 4px; }
-.chip { display: inline-flex; align-items: center; gap: 4px; flex: none; background: var(--sunken); border-radius: 5px; padding: 2px 6px 2px 0; cursor: pointer; font-size: 13px; }
+.chip { will-change: transform; display: inline-flex; align-items: center; gap: 4px; flex: none; background: var(--sunken); border-radius: 5px; padding: 2px 6px 2px 0; cursor: pointer; font-size: 13px; }
 .chip i { width: 4px; align-self: stretch; border-radius: 5px 0 0 5px; }
 .chip .nm { font-weight: 600; }
 .req { display: inline-block; min-width: 16px; height: 16px; line-height: 14px; text-align: center; border: 1px solid var(--text-2); border-radius: 3px; font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.worker { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; height: 30px; overflow: hidden; }
+.worker { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; height: 30px; transition: border-color .3s; }
 .worker.idle { border-style: dashed; font-size: 12.5px; }
 .tag { font-size: 11.5px; color: var(--text-2); white-space: nowrap; margin-left: auto; }
 .steps { display: flex; gap: 3px; flex: none; }
@@ -100,7 +113,7 @@ button[aria-pressed="true"] { background: var(--text); color: var(--surface); bo
     <button id="play">Pause</button>
     <button id="reset">Restart</button>
     <label>Speed <input type="range" id="speed" min="-2" max="3" step="0.5" value="0"> <span id="speedv">1×</span></label>
-    <span style="margin-left:auto;color:var(--text-2)">Substrate worker pods in use: <span id="pods"></span> · t = <span id="clock">0.0</span>s</span>
+    <span style="margin-left:auto;color:var(--text-2)">Substrate worker pods <span id="pods"></span> · t = <span id="clock">0.0</span>s</span>
   </div>
 
   <div id="queues"></div>
@@ -134,7 +147,7 @@ function newSim(preset) {
     now: 0, seq: 0, preset,
     pool: { size: preset.pool, used: 0 },
     lat: { resume: 300, work: 400, suspend: 200 },
-    queues: [], actors: new Map(), log: [],
+    queues: [], actors: new Map(), log: [], flash: [],
     script: (preset.script || []).slice().sort((a, b) => a.at - b.at), scriptPos: 0,
   };
   preset.queues.forEach((c, i) => {
@@ -183,6 +196,7 @@ function submit(q, name, prio, work) {
   const label = `${name}${q.cfg.policy === 'priority' ? ' (priority ' + prio + ')' : ''}`;
   if (q.cfg.maxDepth > 0 && q.depth >= q.cfg.maxDepth) {
     q.stats.rejected++;
+    if (S.flash.length < 20) S.flash.push({ q: q.idx, name });
     logEvent(q, `429 queue full: request for ${label} turned away`);
     return;
   }
@@ -461,6 +475,7 @@ if (typeof document !== 'undefined') (function () {
   const $ = id => document.getElementById(id);
   const color = i => `var(--s${i + 1})`;
   const secs = ms => (ms / 1000).toFixed(1) + 's';
+  const BASE_SPEED = 0.4; // simulated seconds per real second at 1×
   let playing = true, speed = 1, preset = PRESETS[0], last = null;
 
   function reqBox(q, r) {
@@ -471,11 +486,60 @@ if (typeof document !== 'undefined') (function () {
   function chip(a, opts) {
     const q = a.q;
     const reqs = a.pending.slice().sort((x, y) => before(x, y) ? -1 : 1);
-    return `<span class="chip" data-q="${q.idx}" data-actor="${a.name}" title="Click to send ${a.name} another request">` +
+    const shown = reqs.slice(0, 5);
+    return `<span class="chip" data-key="${a.key}" data-q="${q.idx}" data-actor="${a.name}" title="Click to send ${a.name} another request">` +
       `<i style="background:${color(q.idx)}"></i><span class="nm">${a.name}</span>` +
-      (opts && opts.inflight ? `<span class="req" style="border-style:dashed" title="being served">${q.cfg.policy === 'priority' ? opts.inflight.prio : '·'}</span>` : '') +
-      reqs.map(r => reqBox(q, r)).join('') +
+      (opts && opts.inflight ? `<span class="req now" style="border-color:${color(q.idx)}" title="being delivered">${q.cfg.policy === 'priority' ? opts.inflight.prio : '·'}</span>` : '') +
+      shown.map(r => reqBox(q, r)).join('') +
+      (reqs.length > shown.length ? `<span class="more">+${reqs.length - shown.length}</span>` : '') +
       `</span>`;
+  }
+
+  // Motion. The lanes are redrawn every frame; pos remembers where each
+  // actor was last drawn so that it glides to its new place, and leaves a
+  // fading copy behind when it is done.
+  const pos = new Map();
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let lastAnim = 0, lastFlash = 0;
+
+  function ghost(html, cls) {
+    if (still) return;
+    const g = document.createElement('div');
+    g.className = 'ghost ' + cls;
+    g.innerHTML = html;
+    g.addEventListener('animationend', () => g.remove());
+    $('fx').appendChild(g);
+  }
+
+  function animate() {
+    const now = performance.now();
+    const k = still ? 1 : 1 - Math.exp(-Math.min(100, now - lastAnim) / 110);
+    lastAnim = now;
+    const seen = new Set();
+    for (const el of $('queues').querySelectorAll('.lane .chip')) {
+      const key = el.dataset.key, tx = el.offsetLeft, ty = el.offsetTop;
+      let p = pos.get(key);
+      if (!p) { p = { x: tx - 36, y: ty, o: 0 }; pos.set(key, p); }
+      p.x += (tx - p.x) * k; p.y += (ty - p.y) * k; p.o += (1 - p.o) * k;
+      el.style.transform = `translate(${(p.x - tx).toFixed(1)}px,${(p.y - ty).toFixed(1)}px)`;
+      el.style.opacity = p.o.toFixed(2);
+      p.html = `<div style="position:absolute;left:${tx}px;top:${ty}px">${el.outerHTML}</div>`;
+      seen.add(key);
+    }
+    for (const [key, p] of pos) {
+      if (seen.has(key)) continue;
+      ghost(p.html, 'out');
+      pos.delete(key);
+    }
+    // A request turned away by a full queue bounces off the back of the line.
+    while (S.flash.length) {
+      const f = S.flash.shift();
+      if (now - lastFlash < 220) continue;
+      lastFlash = now;
+      const lane = $('runq' + f.q);
+      ghost(`<div style="position:absolute;left:${lane.offsetLeft}px;top:${lane.offsetTop + (lane.offsetHeight - 22) / 2}px">` +
+        `<span class="chip rej"><i></i><span class="nm">${f.name}</span>429 full</span></div>`, 'bounce');
+    }
   }
 
   const STEPS = ['resuming', 'serving', 'suspending'];
@@ -496,13 +560,14 @@ if (typeof document !== 'undefined') (function () {
         <div class="wait" id="runq${q.idx}"></div>
         <div class="arrow" aria-hidden="true">→</div>
         <div class="wk" id="workers${q.idx}"></div>
-      </div>`).join('');
+      </div>`).join('') + '<div id="fx" aria-hidden="true"></div>';
+    pos.clear();
     render();
   }
 
   function render() {
     $('clock').textContent = (S.now / 1000).toFixed(1);
-    $('pods').textContent = `${S.pool.used} of ${S.pool.size}`;
+    $('pods').textContent = '●'.repeat(Math.min(S.pool.used, S.pool.size)) + '○'.repeat(Math.max(0, S.pool.size - S.pool.used));
     for (const q of S.queues) {
       const rq = sortedRunq(q);
       $('runq' + q.idx).innerHTML = rq.map(a => chip(a)).join('') +
@@ -518,9 +583,11 @@ if (typeof document !== 'undefined') (function () {
           return `<span class="track" title="${STEP_LABEL[p]}"><b style="width:${(fill * 100).toFixed(1)}%;background:${color(a.q.idx)}"></b></span>`;
         }).join('');
         const label = w.fail ? 'no free pod' : STEP_LABEL[w.phase] + (a.q !== q ? ` (from ${a.q.name})` : '');
-        return `<div class="worker">${chip(a, { inflight: w.req })}<span class="tag">${label}</span><span class="steps">${steps}</span></div>`;
+        return `<div class="worker busy" style="--c:${color(a.q.idx)}">${chip(a, { inflight: w.req })}<span class="tag">${label}</span><span class="steps">${steps}</span></div>`;
       }).join('') : '<span class="empty">none: uses idle workers of other queues</span>';
     }
+
+    animate();
 
     const lg = $('log');
     const key = S.log.length + ':' + (S.log.length ? S.log[S.log.length - 1].t : 0);
@@ -531,7 +598,7 @@ if (typeof document !== 'undefined') (function () {
   }
 
   function frame(ts) {
-    if (last !== null && playing) advance(S.now + Math.min(100, ts - last) * speed);
+    if (last !== null && playing) advance(S.now + Math.min(100, ts - last) * speed * BASE_SPEED);
     last = ts;
     render();
     requestAnimationFrame(frame);
