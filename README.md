@@ -301,32 +301,3 @@ Things to know:
 * **A failed suspend leaves the actor running** (logged, counted in
   `atequeue_release_failures_total`). With Redis it is retried at the next
   start.
-
-## Layout
-
-```
-cmd/atequeue/        the gateway
-cmd/fakesubstrate/   stand-in for ate-api and the router, for local runs and e2e tests
-internal/sched/      scheduler: queues, workers, stealing, policies (no Substrate or HTTP in it)
-internal/gateway/    HTTP and gRPC: admission, proxying, durable requests, metrics
-internal/store/      durable request store (memory, Redis), leader lock, activation journal
-internal/substrate/  ate-api client
-internal/config/     configuration file
-e2e/                 end-to-end tests of the built binaries
-```
-
-The module depends on Substrate's public API package
-(`github.com/agent-substrate/substrate/pkg/proto/ateapipb`) through a
-`replace` directive pointing at `../substrate`.
-
-## Testing
-
-```sh
-go test -race ./...          # everything
-go test -race -short ./...   # skip the end-to-end tests
-```
-
-The end-to-end tests in `e2e/` build the real `atequeue` and `fakesubstrate`
-binaries and run them as separate processes: HTTP and gRPC requests, priority
-order, overflow, graceful shutdown, and recovery from `kill -9` with Redis.
-They need nothing installed beyond Go; Redis is an in-process server.

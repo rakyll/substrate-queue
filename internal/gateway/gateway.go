@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -197,6 +198,7 @@ func New(o Options) (*Server, error) {
 		// Actors stream (SSE, chunked tool output); never hold bytes back.
 		FlushInterval:  -1,
 		ModifyResponse: grpcStatusToTrailers,
+		BufferPool:     copyBuffers{},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return // the client left; nobody to tell
@@ -215,6 +217,20 @@ func New(o Options) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// copyBuffers recycles the buffers the proxy copies response bodies through;
+// without a pool it allocates a fresh 32 KiB one for every request.
+type copyBuffers struct{}
+
+var copyBufferPool = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+func (copyBuffers) Get() []byte { return copyBufferPool.Get().(*[32 << 10]byte)[:] }
+
+func (copyBuffers) Put(b []byte) {
+	if cap(b) >= 32<<10 {
+		copyBufferPool.Put((*[32 << 10]byte)(b[:32<<10]))
+	}
 }
 
 // SetReady controls what /readyz reports.
