@@ -39,7 +39,6 @@ type Scheduler struct {
 	actors map[ActorRef]*actor
 	seq    uint64
 	closed bool
-	frozen bool
 }
 
 type actorState int
@@ -381,9 +380,6 @@ func (s *Scheduler) enqueue(queueName string, spec Spec) (*Request, error) {
 	}
 
 	now := time.Now()
-	if !spec.Enqueued.IsZero() {
-		now = spec.Enqueued
-	}
 	s.seq++
 	r := &Request{
 		Actor:    spec.Actor,
@@ -508,7 +504,7 @@ func (s *Scheduler) worstLocked(q *queue) *Request {
 
 // eligibleLocked reports whether a worker may take an actor from q now.
 func (s *Scheduler) eligibleLocked(q *queue) bool {
-	if s.frozen || q.runq.len() == 0 || q.gate.probing {
+	if q.runq.len() == 0 || q.gate.probing {
 		return false
 	}
 	return !q.gate.tripped || !time.Now().Before(q.gate.until)
@@ -661,7 +657,7 @@ func (p *worker) resume(a *actor) bool {
 		}
 		s.mu.Unlock()
 
-		err := s.lc.Resume(s.ctx, a.ref, q.cfg.Pool, q.cfg.Release)
+		err := s.lc.Resume(s.ctx, a.ref, q.cfg.Release)
 
 		s.mu.Lock()
 		switch {
@@ -945,25 +941,6 @@ func (s *Scheduler) sleep(d time.Duration) {
 	select {
 	case <-t.C:
 	case <-s.ctx.Done():
-	}
-}
-
-// Freeze stops workers from taking new actors until Thaw; requests are still
-// admitted and actors already on a worker are served. Loading a batch of
-// requests while frozen lets the first pick see all of them.
-func (s *Scheduler) Freeze() {
-	s.mu.Lock()
-	s.frozen = true
-	s.mu.Unlock()
-}
-
-// Thaw undoes Freeze.
-func (s *Scheduler) Thaw() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.frozen = false
-	for _, q := range s.queues {
-		s.wakeLocked(q)
 	}
 }
 

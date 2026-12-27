@@ -44,7 +44,7 @@ func run(log *slog.Logger) error {
 		adminListen = flag.String("admin-listen", ":9090", "address serving /healthz, /readyz, /metrics and /statusz")
 		routerURL   = flag.String("router-url", "http://atenet-router.ate-system.svc", "Substrate router to deliver requests through")
 		maxBody     = flag.Int64("max-buffered-body", gateway.DefaultMaxBufferedBody, "largest request body, in bytes, buffered while queued; larger bodies are streamed at dispatch (-1 buffers nothing)")
-		redisURL    = flag.String("redis-url", os.Getenv("ATEQUEUE_REDIS_URL"), "Redis holding durable requests, as redis://[user:password@]host:port[/db] or rediss://...; prefer the ATEQUEUE_REDIS_URL environment variable when the URL carries a password (default: durable requests are kept in memory and lost on restart)")
+		redisURL    = flag.String("redis-url", os.Getenv("ATEQUEUE_REDIS_URL"), "Redis for standby instances and for suspending actors left running by a crash, as redis://[user:password@]host:port[/db] or rediss://...; prefer the ATEQUEUE_REDIS_URL environment variable when the URL carries a password (default: none)")
 		tlsCert     = flag.String("tls-cert", "", "certificate for serving actor requests over TLS (default: cleartext HTTP/1.1 and HTTP/2)")
 		tlsKey      = flag.String("tls-key", "", "key for --tls-cert")
 		shutdown    = flag.Duration("shutdown-timeout", 30*time.Second, "how long shutdown waits for in-flight requests and for their actors to be released")
@@ -92,12 +92,11 @@ func run(log *slog.Logger) error {
 	// With Redis, hold the leader lock before touching the queue: two
 	// schedulers would each resume and suspend the same actors.
 	var (
-		requests  store.Store
 		lost      <-chan struct{}
 		lifecycle sched.Lifecycle = client
 	)
 	if *redisURL != "" {
-		rs, err := store.NewRedis(ctx, store.RedisOptions{URL: *redisURL, TTL: file.Persistence.TTL})
+		rs, err := store.NewRedis(ctx, store.RedisOptions{URL: *redisURL})
 		if err != nil {
 			return err
 		}
@@ -107,7 +106,6 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		defer release()
-		requests = rs
 
 		// Journal activations, and release the actors a previous process
 		// resumed but did not live to suspend.
@@ -121,7 +119,7 @@ func run(log *slog.Logger) error {
 		}
 		lifecycle = journaled
 	} else {
-		log.Warn("no --redis-url: durable requests are kept in memory and will not survive a restart")
+		log.Warn("no --redis-url: run only one instance; actors left running by a crash will not be suspended")
 	}
 
 	var queueNames, pools []string
@@ -141,21 +139,11 @@ func run(log *slog.Logger) error {
 		RouterURL:       router,
 		MaxBufferedBody: *maxBody,
 		Log:             log,
-		Store:           requests,
-		Durable:         gateway.DurableOptions{TTL: file.Persistence.TTL},
 	})
 	if err != nil {
 		return err
 	}
 	client.WatchPools(ctx, poolRefresh, pools, scheduler.SetPoolSize, log)
-	requeued, closed, err := gw.Recover(ctx)
-	if err != nil {
-		return fmt.Errorf("recovering stored requests: %w", err)
-	}
-	if requeued+closed > 0 {
-		log.Info("recovered stored requests", "requeued", requeued, "settled", closed)
-	}
-
 	// No read or write deadline on actor traffic: requests wait in the queue
 	// and responses stream for as long as the actor takes.
 	// HTTP/1.1 and HTTP/2 share the port, with or without TLS, so plain HTTP
@@ -200,9 +188,6 @@ func run(log *slog.Logger) error {
 	if serr := data.Shutdown(sctx); serr != nil {
 		log.Warn("in-flight requests cut off", "err", serr)
 		data.Close()
-	}
-	if serr := gw.Close(sctx); serr != nil {
-		log.Warn("durable deliveries cut off", "err", serr)
 	}
 	if serr := scheduler.Close(sctx); serr != nil {
 		log.Error("shutdown gave up waiting; some actors may still be running", "err", serr)

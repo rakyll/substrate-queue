@@ -345,56 +345,31 @@ func TestGRPC(t *testing.T) {
 	}
 }
 
-// Requests stored in Redis survive the process being killed outright: the
-// next process suspends the actor left running and serves what was queued, in
-// order.
+// After a kill -9, the next process suspends the actor that was left running
+// before it resumes any other.
 func TestCrashRecovery(t *testing.T) {
 	mr := miniredis.RunT(t)
 	s := newStack(t, 1, "redis://"+mr.Addr())
 	s.startQueue()
 
-	// An actor mid-request when the process dies...
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go s.request(ctx, "demo/blocker", "", "fake-work", "30s")
 	s.eventually("blocker resumed", func() bool { return index(s.events(), "resumed:demo/blocker") >= 0 })
-	// ...and three durable requests waiting behind it.
-	for i := 1; i <= 3; i++ {
-		resp, body, err := s.request(context.Background(), fmt.Sprintf("demo/job%d", i), fmt.Sprintf("payload %d", i),
-			"ate-queue-mode", "async", "ate-queue-request-id", fmt.Sprintf("job-%d", i), "ate-queue-priority", fmt.Sprint(i))
-		if err != nil || resp.StatusCode != http.StatusAccepted {
-			t.Fatalf("job %d: %v %v %q", i, resp, err, body)
-		}
-	}
-
 	if err := s.queue.Process.Signal(syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	s.queue.Wait()
-	cancel()
 	// The dead process's leader lock runs out.
 	mr.FastForward(20 * time.Second)
 
 	s.startQueue()
-	for i := 3; i >= 1; i-- {
-		resp, err := http.Get(fmt.Sprintf("%s/_atequeue/requests/job-%d?wait=20s", s.queueURL, i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != 200 || resp.Header.Get("ate-queue-outcome") != "delivered" ||
-			!strings.Contains(string(body), fmt.Sprintf("actor demo/job%d handled POST /work", i)) {
-			t.Errorf("job %d after restart: %d %q %q", i, resp.StatusCode, resp.Header.Get("ate-queue-outcome"), body)
-		}
+	if resp, body, err := s.request(context.Background(), "demo/next", ""); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("request after restart: %v %v %q", resp, err, body)
 	}
 	ev := s.events()
-	j3, j2, j1 := index(ev, "resumed:demo/job3"), index(ev, "resumed:demo/job2"), index(ev, "resumed:demo/job1")
-	if !(j3 >= 0 && j3 < j2 && j2 < j1) {
-		t.Errorf("recovered order wrong, want job3, job2, job1: %v", ev)
-	}
-	if sb := index(ev, "suspended:demo/blocker"); sb < 0 || sb > j3 {
-		t.Errorf("the actor left running was not suspended before recovery: %v", ev)
+	if sb, next := index(ev, "suspended:demo/blocker"), index(ev, "resumed:demo/next"); sb < 0 || sb > next {
+		t.Errorf("the actor left running was not suspended first: %v", ev)
 	}
 }
 

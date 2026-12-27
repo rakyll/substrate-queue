@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 262" width="880" height="262" role="img" aria-labelledby="t d">
   <title id="t">How a request reaches an actor through atequeue</title>
-  <desc id="d">Clients send requests to atequeue, which queues them, resumes and suspends actors through ate-api, and delivers requests through atenet-router to the actor. Redis optionally stores durable requests.</desc>
+  <desc id="d">Clients send requests to atequeue, which queues them, resumes and suspends actors through ate-api, and delivers requests through atenet-router to the actor. Redis optionally keeps track of resumed actors.</desc>
   <defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#31a947" /></marker><marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#56655b" /></marker></defs>
   <rect width="880" height="262" rx="10" fill="#f6faf7" />
   <g fill="none" stroke="#31a947" stroke-width="1.8" marker-end="url(#a)">

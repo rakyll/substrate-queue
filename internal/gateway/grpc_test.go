@@ -103,7 +103,7 @@ func forActor(actor string, kv ...string) context.Context {
 
 func TestGRPCUnary(t *testing.T) {
 	g := newGRPCWorld(t)
-	e := start(t, g.world, nil, nil)
+	e := start(t, g.world)
 	client := healthpb.NewHealthClient(dial(t, e))
 
 	var hdr metadata.MD
@@ -131,7 +131,7 @@ func TestGRPCUnary(t *testing.T) {
 
 func TestGRPCServerStream(t *testing.T) {
 	g := newGRPCWorld(t)
-	e := start(t, g.world, nil, nil)
+	e := start(t, g.world)
 	ctx, cancel := context.WithCancel(forActor("ns/a"))
 	defer cancel()
 	stream, err := healthpb.NewHealthClient(dial(t, e)).Watch(ctx, &healthpb.HealthCheckRequest{Service: "svc"})
@@ -153,7 +153,7 @@ func TestGRPCServerStream(t *testing.T) {
 
 func TestGRPCBidiStream(t *testing.T) {
 	g := newGRPCWorld(t)
-	e := start(t, g.world, nil, nil)
+	e := start(t, g.world)
 	stream, err := reflectpb.NewServerReflectionClient(dial(t, e)).ServerReflectionInfo(forActor("ns/a"))
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestGRPCQueueErrors(t *testing.T) {
 	g := newGRPCWorld(t)
 	hold := make(chan struct{})
 	g.setHold(hold)
-	e := start(t, g.world, nil, nil)
+	e := start(t, g.world)
 	client := healthpb.NewHealthClient(dial(t, e))
 	req := &healthpb.HealthCheckRequest{Service: "svc"}
 
@@ -198,7 +198,7 @@ func TestGRPCQueueErrors(t *testing.T) {
 		{"no actor", context.Background(), codes.NotFound},
 		{"unknown queue", forActor("ns/a", QueueHeader, "nope"), codes.NotFound},
 		{"bad priority", forActor("ns/a", PriorityHeader, "high"), codes.InvalidArgument},
-		{"durable", forActor("ns/a", ModeHeader, "async"), codes.Unimplemented},
+		{"request id", forActor("ns/a", "ate-queue-request-id", "r"), codes.Unimplemented},
 		{"resume fails", forActor("ns/missing"), codes.NotFound},
 	} {
 		if _, err := client.Check(tc.ctx, req); status.Code(err) != tc.want {
@@ -244,7 +244,7 @@ func TestGRPCDeadline(t *testing.T) {
 	g := newGRPCWorld(t)
 	hold := make(chan struct{})
 	g.setHold(hold)
-	e := start(t, g.world, nil, nil)
+	e := start(t, g.world)
 	client := healthpb.NewHealthClient(dial(t, e))
 	req := &healthpb.HealthCheckRequest{Service: "svc"}
 
@@ -294,7 +294,7 @@ func TestGRPCDeadline(t *testing.T) {
 // router over HTTP/1.1.
 func TestHTTP2WithoutGRPC(t *testing.T) {
 	w := newWorld(t)
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 	tr := &http.Transport{Protocols: new(http.Protocols)}
 	tr.Protocols.SetUnencryptedHTTP2(true)
 	defer tr.CloseIdleConnections()

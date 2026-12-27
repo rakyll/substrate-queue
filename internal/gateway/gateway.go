@@ -27,9 +27,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/rakyll/substrate-queue/internal/config"
 	"github.com/rakyll/substrate-queue/internal/sched"
-	"github.com/rakyll/substrate-queue/internal/store"
 )
 
 const (
@@ -61,6 +59,11 @@ const (
 	MaxPriority = 9
 )
 
+// unsupported lists headers that ask for something atequeue used to do. They
+// are refused rather than ignored: a client that sends one relies on an early
+// answer, or on a repeated request not running twice.
+var unsupported = []string{"ate-queue-mode", "ate-queue-request-id"}
+
 // Options configures a Server.
 type Options struct {
 	Scheduler *sched.Scheduler
@@ -81,40 +84,6 @@ type Options struct {
 	Log       *slog.Logger
 	// Registry receives the gateway's metrics; nil uses a private registry.
 	Registry *prometheus.Registry
-	// Store holds durable requests; nil uses a store that does not outlive
-	// the process.
-	Store store.Store
-	// Durable tunes durable requests; zero fields take defaults.
-	Durable DurableOptions
-}
-
-// DurableOptions bounds durable requests.
-type DurableOptions struct {
-	// TTL is how long results are kept by the default in-memory store. A
-	// Store passed in Options applies its own.
-	TTL time.Duration
-	// MaxBodyBytes is the largest request body accepted.
-	MaxBodyBytes int64
-	// MaxResultBytes is the largest actor response stored.
-	MaxResultBytes int64
-	// DeliveryTimeout bounds one delivery to an actor.
-	DeliveryTimeout time.Duration
-}
-
-func (o DurableOptions) withDefaults() DurableOptions {
-	if o.TTL == 0 {
-		o.TTL = config.DefaultTTL
-	}
-	if o.MaxBodyBytes == 0 {
-		o.MaxBodyBytes = 1 << 20
-	}
-	if o.MaxResultBytes == 0 {
-		o.MaxResultBytes = 4 << 20
-	}
-	if o.DeliveryTimeout == 0 {
-		o.DeliveryTimeout = 10 * time.Minute
-	}
-	return o
 }
 
 // Server queues and proxies requests.
@@ -123,7 +92,6 @@ type Server struct {
 	queues  map[string]bool
 	deflt   string
 	router  *url.URL
-	durable *durable
 	proxy   *httputil.ReverseProxy
 	maxBody int64
 	log     *slog.Logger
@@ -180,10 +148,6 @@ func New(o Options) (*Server, error) {
 	s.ready.Store(true)
 	router := o.RouterURL
 	s.router = router
-	if o.Store == nil {
-		o.Store = store.NewMemory(o.Durable.withDefaults().TTL)
-	}
-	s.durable = newDurable(s, o.Store, o.Durable, o.Transport)
 	s.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(router)
@@ -191,7 +155,6 @@ func New(o Options) (*Server, error) {
 			pr.SetXForwarded()
 			pr.Out.Header.Del(PriorityHeader)
 			pr.Out.Header.Del(TimeoutHeader)
-			pr.Out.Header.Del(ModeHeader)
 			pr.Out.Header.Del(QueueHeader)
 		},
 		Transport: o.Transport,
@@ -304,20 +267,7 @@ func (s *Server) buffer(r *http.Request) error {
 	return nil
 }
 
-// Recover queues again the durable requests a previous process left
-// unfinished, and settles those it cannot. Call it before serving.
-func (s *Server) Recover(ctx context.Context) (requeued, closed int, err error) {
-	return s.durable.Recover(ctx)
-}
-
-// Close waits for durable requests in delivery. Drain the scheduler first.
-func (s *Server) Close(ctx context.Context) error { return s.durable.Close(ctx) }
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get(TargetActorHeader) == "" && strings.HasPrefix(r.URL.Path, RequestsPath) {
-		s.durable.serveRequests(w, r)
-		return
-	}
 	actor, ok := ParseTargetActor(r.Header.Get(TargetActorHeader))
 	if !ok {
 		s.requests.WithLabelValues("", "invalid").Inc()
@@ -337,21 +287,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	mode := strings.ToLower(strings.TrimSpace(r.Header.Get(ModeHeader)))
-	if mode != "" && mode != "async" && mode != "sync" {
-		s.requests.WithLabelValues(queue, "invalid").Inc()
-		fail(w, r, http.StatusBadRequest, ModeHeader+" must be sync or async")
-		return
-	}
-	if id := r.Header.Get(RequestIDHeader); id != "" || mode == "async" {
-		if isGRPC(r) {
-			// A stored exchange keeps neither trailers nor streams.
+	for _, h := range unsupported {
+		if r.Header.Get(h) != "" {
 			s.requests.WithLabelValues(queue, "invalid").Inc()
-			fail(w, r, http.StatusNotImplemented, "gRPC calls cannot be durable: drop "+RequestIDHeader+" and "+ModeHeader)
+			fail(w, r, http.StatusNotImplemented, h+" is not supported")
 			return
 		}
-		s.durable.serve(w, r, queue, sp, id, mode == "async")
-		return
 	}
 	if err := s.buffer(r); err != nil {
 		s.requests.WithLabelValues(queue, "canceled").Inc()

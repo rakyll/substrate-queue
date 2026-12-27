@@ -8,8 +8,8 @@
 # atequeue in front of it, then sends requests and shows what happened to
 # the actors.
 #
-# Set ATEQUEUE_REDIS_URL (e.g. redis://127.0.0.1:6379) to also see durable
-# requests survive a kill -9.
+# Set ATEQUEUE_REDIS_URL (e.g. redis://127.0.0.1:6379) to also see recovery
+# from a kill -9.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -153,39 +153,20 @@ curl -s -i -H 'ate-target-actor: demo/visitor' -H 'ate-queue: guest' "$QUEUE/hel
 quiet
 events
 
-bold "6. An async request is queued, answered 202, and its result fetched later"
-req demo/job -H 'ate-queue-mode: async' -H 'ate-queue-request-id: demo-job-1' -d '{"task": 1}' | sed 's/^/    /'
-note "GET /_atequeue/requests/demo-job-1?wait=10s"
-curl -s -i "$QUEUE/_atequeue/requests/demo-job-1?wait=10s" | tr -d '\r' |
-  grep -i -E '^HTTP|^ate-queue-outcome|^actor' | sed 's/^/    /'
-quiet
-events
-
 if [ -n "${ATEQUEUE_REDIS_URL:-}" ]; then
-  bold "7. With Redis, queued requests survive kill -9"
+  bold "6. With Redis, an actor left running by kill -9 is suspended at the next start"
   req demo/blocker -H 'fake-work: 30s' -o /dev/null &
   blocker=$!
   sleep 0.6
-  for i in 1 2 3; do
-    req "demo/durable-$i" -H 'ate-queue-mode: async' -H "ate-queue-request-id: demo-durable-$i-$$" \
-      -H "ate-queue-priority: $i" -d "payload $i" -o /dev/null -w "    durable-$i queued: HTTP %{http_code}\n"
-  done
-  note "kill -9 atequeue, with demo/blocker still resumed and three requests queued"
+  note "kill -9 atequeue, with demo/blocker still resumed"
   kill -9 "$QUEUE_PID"
   wait "$QUEUE_PID" "$blocker" 2>/dev/null || true
   events
   note "starting a new atequeue (it waits up to 15s for the dead one's leader lock to expire)"
   start_queue
-  for i in 3 2 1; do
-    curl -s -i "$QUEUE/_atequeue/requests/demo-durable-$i-$$?wait=20s" | tr -d '\r' |
-      grep -i -E '^ate-queue-outcome|^actor' | tr '\n' ' ' | sed 's/^/    /'
-    echo
-  done
-  quiet
-  note "the leftover actor was suspended first, then the queue was served by priority:"
   events
 else
-  bold "7. (skipped) Set ATEQUEUE_REDIS_URL to see queued requests survive kill -9"
+  bold "6. (skipped) Set ATEQUEUE_REDIS_URL to see recovery from kill -9"
 fi
 
 bold "Queue state (GET $ADMIN/statusz) and counters (GET $ADMIN/metrics)"

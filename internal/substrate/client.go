@@ -150,23 +150,12 @@ func withTimeout(ctx context.Context, d time.Duration) (context.Context, context
 	return context.WithTimeout(ctx, d)
 }
 
-// Resume implements sched.Lifecycle. Substrate chooses the pool, from the
-// worker selectors of the actor and its template; an actor that lands
-// elsewhere than on the wanted pool is served all the same, with a warning.
-func (c *Client) Resume(ctx context.Context, a sched.ActorRef, pool string, _ sched.ReleaseMode) error {
+// Resume implements sched.Lifecycle.
+func (c *Client) Resume(ctx context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
 	ctx, cancel := withTimeout(ctx, c.resume)
 	defer cancel()
-	resp, err := c.api.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: objectRef(a)})
-	if err != nil {
-		return classifyResume(err)
-	}
-	if w := resp.GetActor().GetStatus().GetWorkerAssignment(); w != nil {
-		if got := w.GetWorkerNamespace() + "/" + w.GetWorkerPool(); got != pool {
-			slog.Warn("actor runs on a different worker pool than its queue's; check its workerSelector",
-				"actor", a.String(), "pool", got, "want", pool)
-		}
-	}
-	return nil
+	_, err := c.api.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: objectRef(a)})
+	return classifyResume(err)
 }
 
 // PoolSizes returns how many actors each worker pool can hold, counting the

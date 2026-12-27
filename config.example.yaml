@@ -1,8 +1,5 @@
 # atequeue configuration. This is every setting there is.
 
-persistence:
-  ttl: 1h              # how long a durable request's result is kept
-
 # A request picks its queue with the "ate-queue" header; one that sends no
 # such header goes to the first queue listed.
 queues:

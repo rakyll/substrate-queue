@@ -116,7 +116,7 @@ func TestLifecycleCalls(t *testing.T) {
 	api, c := serve(t)
 	ctx := context.Background()
 	a := sched.ActorRef{Atespace: "ns", Name: "a"}
-	if err := c.Resume(ctx, a, "ns/pool", sched.ReleaseSuspend); err != nil {
+	if err := c.Resume(ctx, a, sched.ReleaseSuspend); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(ctx, a, sched.ReleaseSuspend); err != nil {
@@ -147,7 +147,7 @@ func TestResumeErrorClasses(t *testing.T) {
 		{codes.PermissionDenied, false, false},
 	} {
 		api.err = status.Error(tc.code, "boom")
-		err := c.Resume(context.Background(), a, "ns/pool", sched.ReleaseSuspend)
+		err := c.Resume(context.Background(), a, sched.ReleaseSuspend)
 		if errors.Is(err, sched.ErrCapacity) != tc.capacity || errors.Is(err, sched.ErrRetry) != tc.retry {
 			t.Errorf("%s: classified as %v", tc.code, err)
 		}

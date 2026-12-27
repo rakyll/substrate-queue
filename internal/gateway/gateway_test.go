@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,13 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/rakyll/substrate-queue/internal/config"
 	"github.com/rakyll/substrate-queue/internal/sched"
-	"github.com/rakyll/substrate-queue/internal/store"
 )
 
 // world is a fake Substrate: a lifecycle and the router in front of actors.
@@ -46,7 +43,7 @@ func newWorld(t *testing.T) *world {
 	return w
 }
 
-func (w *world) Resume(_ context.Context, a sched.ActorRef, _ string, _ sched.ReleaseMode) error {
+func (w *world) Resume(_ context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Name == "missing" {
@@ -123,15 +120,12 @@ type env struct {
 	front *httptest.Server
 }
 
-// start brings up a gateway over w. st may be nil for the in-memory store.
-func start(t *testing.T, w *world, st store.Store, mutate func(*config.File)) *env {
+// start brings up a gateway over w.
+func start(t *testing.T, w *world) *env {
 	t.Helper()
 	file, err := config.Parse([]byte(testConfig))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if mutate != nil {
-		mutate(file)
 	}
 	cfg, err := file.Build()
 	if err != nil {
@@ -145,8 +139,7 @@ func start(t *testing.T, w *world, st store.Store, mutate func(*config.File)) *e
 	}
 	u, _ := url.Parse(w.url)
 	gw, err := New(Options{
-		Scheduler: s, Queues: []string{"main", "side"}, RouterURL: u, Log: log, Store: st,
-		Durable: DurableOptions{MaxBodyBytes: 64, MaxResultBytes: 4096},
+		Scheduler: s, Queues: []string{"main", "side"}, RouterURL: u, Log: log,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +162,6 @@ func (e *env) stop() {
 	e.front.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	e.gw.Close(ctx)
 	e.sched.Close(ctx)
 	e.front = nil
 }
@@ -219,7 +211,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 func depth(e *env) int { return e.sched.Stats()[0].Depth }
 
 func TestProxyResumesDeliversSuspends(t *testing.T) {
-	e := start(t, newWorld(t), nil, nil)
+	e := start(t, newWorld(t))
 	resp, body := e.do(t, "POST", "/v1/run?x=1", "ns/a", "hello", PriorityHeader, "3")
 	if resp.StatusCode != http.StatusCreated || body != "POST /v1/run?x=1 hello" {
 		t.Fatalf("got %d %q", resp.StatusCode, body)
@@ -239,7 +231,7 @@ func TestProxyResumesDeliversSuspends(t *testing.T) {
 // A request names its queue; without a name it joins the first one.
 func TestQueueSelection(t *testing.T) {
 	w := newWorld(t)
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 	if resp, _ := e.do(t, "GET", "/", "ns/a", ""); resp.Header.Get(QueueHeader) != "main" {
 		t.Errorf("default queue = %q, want main", resp.Header.Get(QueueHeader))
 	}
@@ -261,7 +253,7 @@ func TestQueueSelection(t *testing.T) {
 }
 
 func TestRequestValidation(t *testing.T) {
-	e := start(t, newWorld(t), nil, nil)
+	e := start(t, newWorld(t))
 	for _, tc := range []struct {
 		name, actor string
 		hdr         []string
@@ -273,8 +265,8 @@ func TestRequestValidation(t *testing.T) {
 		{"unknown queue", "ns/a", []string{QueueHeader, "nope"}, http.StatusNotFound},
 		{"bad priority", "ns/a", []string{PriorityHeader, "high"}, http.StatusBadRequest},
 		{"bad timeout", "ns/a", []string{TimeoutHeader, "soon"}, http.StatusBadRequest},
-		{"bad mode", "ns/a", []string{ModeHeader, "later"}, http.StatusBadRequest},
-		{"bad request id", "ns/a", []string{RequestIDHeader, "has space"}, http.StatusBadRequest},
+		{"async mode", "ns/a", []string{"ate-queue-mode", "async"}, http.StatusNotImplemented},
+		{"request id", "ns/a", []string{"ate-queue-request-id", "r"}, http.StatusNotImplemented},
 		{"resume fails", "ns/missing", nil, http.StatusNotFound},
 	} {
 		if resp, body := e.do(t, "GET", "/", tc.actor, "", tc.hdr...); resp.StatusCode != tc.want {
@@ -292,7 +284,7 @@ func TestQueueingPriorityAndOverflow(t *testing.T) {
 	w := newWorld(t)
 	hold := make(chan struct{})
 	w.setHold(hold)
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 
 	type reply struct {
 		name string
@@ -335,7 +327,7 @@ func TestQueueTimeout(t *testing.T) {
 	w := newWorld(t)
 	hold := make(chan struct{})
 	w.setHold(hold)
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 	go e.send("GET", "/", "ns/blocker", "")
 	<-w.arrived
 	resp, _ := e.do(t, "GET", "/", "ns/a", "", TimeoutHeader, "0.05")
@@ -351,7 +343,7 @@ func TestAbandonedRequestLeavesQueue(t *testing.T) {
 	w := newWorld(t)
 	hold := make(chan struct{})
 	w.setHold(hold)
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 	go e.send("GET", "/", "ns/blocker", "")
 	<-w.arrived
 
@@ -383,7 +375,7 @@ func TestStreamingResponse(t *testing.T) {
 		rw.(http.Flusher).Flush()
 		<-r.Context().Done() // never finishes on its own
 	})
-	e := start(t, w, nil, nil)
+	e := start(t, w)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", e.front.URL+"/", nil)
@@ -405,230 +397,8 @@ func TestStreamingResponse(t *testing.T) {
 	eventually(t, "suspend after stream closes", func() bool { return len(e.log()) == 2 })
 }
 
-func TestAsyncRequest(t *testing.T) {
-	w := newWorld(t)
-	hold := make(chan struct{})
-	w.setHold(hold)
-	e := start(t, w, nil, nil)
-
-	resp, body := e.do(t, "POST", "/job?n=1", "ns/a", "payload", ModeHeader, "async", "X-Custom", "v")
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status %d %q, want 202", resp.StatusCode, body)
-	}
-	var st requestStatus
-	if err := json.Unmarshal([]byte(body), &st); err != nil || st.ID == "" || st.ID != resp.Header.Get(RequestIDHeader) {
-		t.Fatalf("body %q, header id %q", body, resp.Header.Get(RequestIDHeader))
-	}
-	loc := resp.Header.Get("Location")
-	<-w.arrived
-
-	// Still running: the status says so, and a long-poll waits.
-	resp, body = e.do(t, "GET", loc, "", "")
-	if resp.StatusCode != http.StatusAccepted || !strings.Contains(body, `"running"`) {
-		t.Errorf("mid-flight status %d %q", resp.StatusCode, body)
-	}
-	if resp, _ := e.do(t, "DELETE", loc, "", ""); resp.StatusCode != http.StatusConflict {
-		t.Errorf("cancel of a running request: %d, want 409", resp.StatusCode)
-	}
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		close(hold)
-	}()
-	resp, body = e.do(t, "GET", loc+"?wait=5s", "", "")
-	if resp.StatusCode != http.StatusCreated || body != "POST /job?n=1 payload" {
-		t.Fatalf("result = %d %q", resp.StatusCode, body)
-	}
-	if resp.Header.Get(OutcomeHeader) != "delivered" || resp.Header.Get("X-Actor") != "ns/a" {
-		t.Errorf("result headers = %v", resp.Header)
-	}
-	// The result can be fetched again.
-	if resp, body := e.do(t, "GET", loc, "", ""); resp.StatusCode != http.StatusCreated || body != "POST /job?n=1 payload" {
-		t.Errorf("second fetch = %d %q", resp.StatusCode, body)
-	}
-	if resp, _ := e.do(t, "GET", RequestsPath+"nope", "", ""); resp.StatusCode != http.StatusNotFound {
-		t.Errorf("unknown id: %d", resp.StatusCode)
-	}
-}
-
-// A request ID makes a request idempotent: repeats attach to the original or
-// replay its result, and the actor sees the request once.
-func TestRequestIDDeduplicates(t *testing.T) {
-	w := newWorld(t)
-	hold := make(chan struct{})
-	w.setHold(hold)
-	e := start(t, w, nil, nil)
-
-	results := make(chan string, 2)
-	for range 2 {
-		go func() {
-			resp, body, _ := e.send("POST", "/", "ns/a", "x", RequestIDHeader, "req-1")
-			results <- fmt.Sprint(resp.StatusCode, " ", body)
-		}()
-	}
-	<-w.arrived
-	close(hold)
-	a, b := <-results, <-results
-	if a != b || a != "201 POST / x" {
-		t.Errorf("results %q and %q", a, b)
-	}
-	resp, body := e.do(t, "POST", "/", "ns/a", "x", RequestIDHeader, "req-1")
-	if resp.StatusCode != http.StatusCreated || body != "POST / x" {
-		t.Errorf("replay = %d %q", resp.StatusCode, body)
-	}
-	select {
-	case extra := <-w.arrived:
-		t.Errorf("actor %s received the request again", extra)
-	case <-time.After(30 * time.Millisecond):
-	}
-}
-
-func TestDurableLimitsAndCancel(t *testing.T) {
-	w := newWorld(t)
-	hold := make(chan struct{})
-	w.setHold(hold)
-	e := start(t, w, nil, nil)
-
-	if resp, _ := e.do(t, "POST", "/", "ns/a", strings.Repeat("x", 65), ModeHeader, "async"); resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("oversized durable body: %d, want 413", resp.StatusCode)
-	}
-
-	go e.send("GET", "/", "ns/blocker", "")
-	<-w.arrived
-	resp, _ := e.do(t, "POST", "/", "ns/a", "x", ModeHeader, "async")
-	loc := resp.Header.Get("Location")
-	if resp, _ := e.do(t, "DELETE", loc, "", ""); resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("cancel: %d, want 204", resp.StatusCode)
-	}
-	resp, _ = e.do(t, "GET", loc, "", "")
-	if resp.Header.Get(OutcomeHeader) != "canceled" {
-		t.Errorf("outcome after cancel = %q (status %d)", resp.Header.Get(OutcomeHeader), resp.StatusCode)
-	}
-	if resp, _ := e.do(t, "DELETE", loc, "", ""); resp.StatusCode != http.StatusConflict {
-		t.Errorf("second cancel: %d, want 409", resp.StatusCode)
-	}
-	close(hold)
-	eventually(t, "idle", func() bool { return e.sched.Stats()[0].Running == 0 })
-	for _, ev := range e.log() {
-		if strings.HasSuffix(ev, " a") {
-			t.Errorf("canceled request's actor was touched: %v", e.log())
-		}
-	}
-
-	// A response larger than the store keeps is reported, not truncated.
-	w.router.Config.Handler = http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-		rw.Write([]byte(strings.Repeat("y", 5000)))
-	})
-	resp, _ = e.do(t, "POST", "/", "ns/big", "x", RequestIDHeader, "big-1")
-	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get(OutcomeHeader) != "response_too_large" {
-		t.Errorf("oversized response: %d %q", resp.StatusCode, resp.Header.Get(OutcomeHeader))
-	}
-}
-
-func newRedisStore(t *testing.T, mr *miniredis.Miniredis) *store.Redis {
-	t.Helper()
-	r, err := store.NewRedis(context.Background(), store.RedisOptions{URL: "redis://" + mr.Addr(), TTL: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { r.Close() })
-	return r
-}
-
-// Queued durable requests survive a restart and are delivered, in their
-// original order, by the next process.
-func TestRecoveryAfterRestart(t *testing.T) {
-	mr := miniredis.RunT(t)
-	w := newWorld(t)
-	hold := make(chan struct{})
-	w.setHold(hold)
-	unlimited := func(f *config.File) { f.Queues[0].MaxDepth = 0 }
-	e1 := start(t, w, newRedisStore(t, mr), unlimited)
-
-	post := func(e *env, actor, priority, id string) {
-		t.Helper()
-		resp, body := e.do(t, "POST", "/work", actor, "from "+id, ModeHeader, "async", RequestIDHeader, id, PriorityHeader, priority)
-		if resp.StatusCode != http.StatusAccepted {
-			t.Fatalf("%s: %d %q", id, resp.StatusCode, body)
-		}
-	}
-	post(e1, "ns/first", "0", "first")
-	<-w.arrived // "first" is with its actor
-	post(e1, "ns/low", "1", "low")
-	post(e1, "ns/high", "5", "high")
-	post(e1, "ns/mid", "3", "mid")
-
-	// Shut down with one request in flight and three queued. The in-flight
-	// one completes; the queued ones stay in Redis.
-	stopped := make(chan struct{})
-	go func() {
-		e1.stop()
-		close(stopped)
-	}()
-	eventually(t, "drain", func() bool { return depth(e1) == 0 })
-	close(hold)
-	<-stopped
-
-	w.setHold(nil)
-	e2 := start(t, w, newRedisStore(t, mr), unlimited)
-	requeued, settled, err := e2.gw.Recover(context.Background())
-	if err != nil || requeued != 3 || settled != 0 {
-		t.Fatalf("Recover = %d requeued, %d settled, %v; want 3, 0", requeued, settled, err)
-	}
-	if got := []string{<-w.arrived, <-w.arrived, <-w.arrived}; got[0] != "ns/high" || got[1] != "ns/mid" || got[2] != "ns/low" {
-		t.Errorf("recovered delivery order = %v, want high, mid, low", got)
-	}
-	for _, id := range []string{"first", "low", "high", "mid"} {
-		resp, body := e2.do(t, "GET", RequestsPath+id+"?wait=5s", "", "")
-		if resp.StatusCode != http.StatusCreated || body != "POST /work from "+id {
-			t.Errorf("%s after restart: %d %q", id, resp.StatusCode, body)
-		}
-	}
-}
-
-// A request that was with its actor when the process died is not delivered
-// a second time: the actor may already have acted on it.
-func TestRecoveryOfInterruptedRequest(t *testing.T) {
-	mr := miniredis.RunT(t)
-	st := newRedisStore(t, mr)
-	ctx := context.Background()
-	st.Put(ctx, &store.Record{
-		ID: "r", Queue: "main", Actor: sched.ActorRef{Atespace: "ns", Name: "a"}, Enqueued: time.Now(),
-		Method: "POST", URI: "/", Body: []byte("x"),
-	})
-	st.SetRunning(ctx, "r")
-
-	w := newWorld(t)
-	e := start(t, w, st, nil)
-	requeued, settled, err := e.gw.Recover(ctx)
-	if err != nil || requeued != 0 || settled != 1 {
-		t.Fatalf("Recover = %d requeued, %d settled, %v; want 0, 1", requeued, settled, err)
-	}
-	resp, _ := e.do(t, "GET", RequestsPath+"r", "", "")
-	if resp.Header.Get(OutcomeHeader) != "interrupted" || resp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("outcome %q status %d, want interrupted 503", resp.Header.Get(OutcomeHeader), resp.StatusCode)
-	}
-	if len(w.log()) != 0 {
-		t.Errorf("interrupted request was redelivered: %v", w.log())
-	}
-}
-
-// A stored request whose queue has since been removed is settled, not lost.
-func TestRecoveryOfRequestForRemovedQueue(t *testing.T) {
-	mr := miniredis.RunT(t)
-	st := newRedisStore(t, mr)
-	ctx := context.Background()
-	st.Put(ctx, &store.Record{ID: "r", Queue: "gone", Actor: sched.ActorRef{Atespace: "ns", Name: "a"}, Enqueued: time.Now(), Method: "GET", URI: "/"})
-	e := start(t, newWorld(t), st, nil)
-	if _, settled, err := e.gw.Recover(ctx); err != nil || settled != 1 {
-		t.Fatalf("settled = %d, %v", settled, err)
-	}
-	if resp, _ := e.do(t, "GET", RequestsPath+"r", "", ""); resp.Header.Get(OutcomeHeader) != "unrouted" {
-		t.Errorf("outcome = %q, want unrouted", resp.Header.Get(OutcomeHeader))
-	}
-}
-
 func TestAdminEndpoints(t *testing.T) {
-	e := start(t, newWorld(t), nil, nil)
+	e := start(t, newWorld(t))
 	e.do(t, "GET", "/", "ns/a", "")
 	admin := httptest.NewServer(e.gw.AdminHandler())
 	defer admin.Close()

@@ -31,7 +31,7 @@ func newFakeLC() *fakeLC {
 	return &fakeLC{running: map[ActorRef]bool{}, attempts: map[ActorRef]int{}}
 }
 
-func (f *fakeLC) Resume(ctx context.Context, a ActorRef, _ string, _ ReleaseMode) error {
+func (f *fakeLC) Resume(ctx context.Context, a ActorRef, _ ReleaseMode) error {
 	f.mu.Lock()
 	gate := f.gate
 	f.mu.Unlock()
@@ -877,26 +877,6 @@ func TestReleaseModes(t *testing.T) {
 	}
 	if lc.count("suspend none") != 0 || lc.count("pause none") != 0 {
 		t.Errorf("events = %v, want no release for mode none", lc.log())
-	}
-}
-
-// Requests loaded while frozen are all in place before the first pick.
-func TestFreezeThaw(t *testing.T) {
-	lc := newFakeLC()
-	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", Policy: mustPolicy(t, "priority")}}})
-	s.Freeze()
-	out := make(chan result, 3)
-	for i, n := range []string{"low", "mid", "high"} {
-		submit(t, s, "q", Spec{Actor: ref(n), Priority: i}, n, out)
-	}
-	select {
-	case r := <-out:
-		t.Fatalf("%s granted while frozen", r.name)
-	case <-time.After(20 * time.Millisecond):
-	}
-	s.Thaw()
-	if got := serveInOrder(t, out, 3); !equal(got, []string{"high", "mid", "low"}) {
-		t.Errorf("order = %v", got)
 	}
 }
 

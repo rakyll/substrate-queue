@@ -12,8 +12,8 @@ import (
 // resume and a suspend of hundreds of milliseconds each.
 type nopLC struct{}
 
-func (nopLC) Resume(context.Context, ActorRef, string, ReleaseMode) error { return nil }
-func (nopLC) Release(context.Context, ActorRef, ReleaseMode) error        { return nil }
+func (nopLC) Resume(context.Context, ActorRef, ReleaseMode) error  { return nil }
+func (nopLC) Release(context.Context, ActorRef, ReleaseMode) error { return nil }
 
 func benchSched(b *testing.B, workers int, queues ...QueueConfig) *Scheduler {
 	b.Helper()
@@ -125,8 +125,8 @@ func BenchmarkSharedPool(b *testing.B) {
 func BenchmarkSubmitCancel(b *testing.B) {
 	for _, depth := range []int{0, 1_000, 100_000} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
-			s := benchSched(b, 1, QueueConfig{Name: "q"})
-			s.Freeze() // nothing is served; the backlog stays put
+			// An empty pool: nothing is served, and the backlog stays put.
+			s := benchSched(b, 0, QueueConfig{Name: "q"})
 			for i, a := range benchActors(depth) {
 				if _, err := s.Submit("q", Spec{Actor: a, Priority: i % 10}); err != nil {
 					b.Fatal(err)

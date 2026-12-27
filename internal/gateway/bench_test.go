@@ -28,8 +28,8 @@ import (
 
 type nopLC struct{}
 
-func (nopLC) Resume(context.Context, sched.ActorRef, string, sched.ReleaseMode) error { return nil }
-func (nopLC) Release(context.Context, sched.ActorRef, sched.ReleaseMode) error        { return nil }
+func (nopLC) Resume(context.Context, sched.ActorRef, sched.ReleaseMode) error  { return nil }
+func (nopLC) Release(context.Context, sched.ActorRef, sched.ReleaseMode) error { return nil }
 
 const benchActorCount = 256
 
@@ -56,7 +56,6 @@ func benchGateway(b *testing.B, backendURL string) string {
 	b.Cleanup(func() {
 		s.Drain()
 		front.Close()
-		gw.Close(context.Background())
 		s.Close(context.Background())
 	})
 	return front.URL
@@ -73,7 +72,7 @@ func benchBackend(b *testing.B) string {
 }
 
 // benchHTTP posts small requests at target from parallel clients.
-func benchHTTP(b *testing.B, target string, header func(n uint64, h http.Header)) {
+func benchHTTP(b *testing.B, target string) {
 	b.Helper()
 	client := &http.Client{Transport: &http.Transport{MaxIdleConns: 1024, MaxIdleConnsPerHost: 1024}}
 	b.Cleanup(client.CloseIdleConnections)
@@ -85,9 +84,6 @@ func benchHTTP(b *testing.B, target string, header func(n uint64, h http.Header)
 			n := next.Add(1)
 			req, _ := http.NewRequest("POST", target+"/work", strings.NewReader(`{"n":1}`))
 			req.Header.Set(TargetActorHeader, fmt.Sprintf("bench/a%d", n%benchActorCount))
-			if header != nil {
-				header(n, req.Header)
-			}
 			resp, err := client.Do(req)
 			if err != nil {
 				b.Error(err)
@@ -106,20 +102,12 @@ func benchHTTP(b *testing.B, target string, header func(n uint64, h http.Header)
 // The same request straight to the backend: the baseline the gateway
 // benchmarks are read against.
 func BenchmarkHTTPDirect(b *testing.B) {
-	benchHTTP(b, benchBackend(b), nil)
+	benchHTTP(b, benchBackend(b))
 }
 
 // A request queued, dispatched and proxied.
 func BenchmarkHTTPProxy(b *testing.B) {
-	benchHTTP(b, benchGateway(b, benchBackend(b)), nil)
-}
-
-// A durable request: stored (in memory), delivered detached from the
-// connection, its result stored and then returned.
-func BenchmarkHTTPDurable(b *testing.B) {
-	benchHTTP(b, benchGateway(b, benchBackend(b)), func(n uint64, h http.Header) {
-		h.Set(RequestIDHeader, fmt.Sprintf("bench-%d-%d", b.N, n))
-	})
+	benchHTTP(b, benchGateway(b, benchBackend(b)))
 }
 
 func benchGRPCBackend(b *testing.B) string {

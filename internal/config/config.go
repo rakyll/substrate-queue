@@ -14,21 +14,11 @@ import (
 	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
-// DefaultTTL is how long results are kept when the file does not say.
-const DefaultTTL = time.Hour
-
 // File is the configuration file.
 type File struct {
-	Persistence Persistence `yaml:"persistence"`
 	// Queues lists the queues. A request names its queue; one that names
 	// none goes to the first.
 	Queues []Queue `yaml:"queues"`
-}
-
-// Persistence configures durable requests.
-type Persistence struct {
-	// TTL is how long a finished request's result stays retrievable.
-	TTL time.Duration `yaml:"ttl"`
 }
 
 // Queue configures one queue.
@@ -79,12 +69,6 @@ func Parse(data []byte) (*File, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
-	}
-	if f.Persistence.TTL < 0 {
-		return nil, errors.New("config: persistence.ttl must not be negative")
-	}
-	if f.Persistence.TTL == 0 {
-		f.Persistence.TTL = DefaultTTL
 	}
 	if _, err := f.Build(); err != nil {
 		return nil, err

@@ -46,13 +46,12 @@ const (
 // Lifecycle moves actors on and off worker pods. Implementations apply their own
 // timeouts and must be safe for concurrent use.
 type Lifecycle interface {
-	// Resume returns once the actor is running. pool is the worker pool it
-	// is expected to run on, and release is how it will be released
-	// afterwards, for implementations that keep track of what they have
-	// resumed. Wrap ErrCapacity when no worker pod is available
+	// Resume returns once the actor is running. release is how the actor
+	// will be released afterwards, for implementations that keep track of
+	// what they have resumed. Wrap ErrCapacity when no worker pod is available
 	// and ErrRetry when the actor is mid-transition; any other error fails
 	// the actor's queued requests.
-	Resume(ctx context.Context, actor ActorRef, pool string, release ReleaseMode) error
+	Resume(ctx context.Context, actor ActorRef, release ReleaseMode) error
 	// Release suspends or pauses the actor. Wrap ErrRetry for a failure worth
 	// another attempt.
 	Release(ctx context.Context, actor ActorRef, mode ReleaseMode) error
@@ -149,10 +148,6 @@ type Spec struct {
 	Priority int
 	// Timeout caps the queue wait below the queue's MaxWaitDur; 0 uses MaxWaitDur.
 	Timeout time.Duration
-	// Enqueued backdates a request recovered from persistent storage, so that
-	// it keeps the rank and deadline it had; zero means now. Recovered
-	// requests must be submitted oldest first.
-	Enqueued time.Time
 }
 
 // Request is a queued request as a Policy sees it.
