@@ -138,7 +138,7 @@ The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and `/m
 - **Ordering is approximate when a pool is fuller than it looks.** If actors that atequeue does not manage run on the same pool, or an actor needs more CPU or memory than a worker has left, resumes are refused and retried, and the best-ranked actor may not go first.
 - **Autoscaling needs its own signal.** atequeue does not resume actors beyond the size of the pool, so refused resumes will not show the backlog. Scale on `atequeue_queue_depth`, and note that nothing runs while a pool has no workers.
 - **Requests live only as long as their connection.** If a client disconnects or atequeue restarts, its request is lost and the client has to send it again.
-- **Some HTTP/1 disconnects go unnoticed.** If a client hangs up while a body larger than `--max-buffered-body` is waiting, the request keeps its place in the queue.
+- **Some HTTP/1 disconnects can go unnoticed.** Request bodies are read while they wait, into memory and then into temporary files. Once those files take up `--max-spool` (1 GiB by default), a client that hangs up while a large body is waiting keeps its place in the queue.
 
 ## Roadmap
 

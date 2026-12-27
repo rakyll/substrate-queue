@@ -52,6 +52,8 @@ const (
 
 	// DefaultMaxBufferedBody is the default for Options.MaxBufferedBody.
 	DefaultMaxBufferedBody = 256 << 10
+	// DefaultMaxSpool is the default for Options.MaxSpool.
+	DefaultMaxSpool = 1 << 30
 
 	// MinPriority and MaxPriority bound what a client may ask for. Clients
 	// are not authenticated, so the range is fixed rather than trusted.
@@ -71,13 +73,16 @@ type Options struct {
 	Queues []string
 	// RouterURL is the Substrate router (atenet-router) to deliver through.
 	RouterURL *url.URL
-	// MaxBufferedBody is the largest request body read into memory at
-	// admission. net/http only notices an HTTP/1 client hanging up once the
-	// request body has been read, so a buffered request that is abandoned
-	// leaves the queue at once, while a larger one holds its place until it
-	// is dispatched or expires. Zero uses DefaultMaxBufferedBody; negative
-	// disables buffering.
+	// MaxBufferedBody is how much of a request body is kept in memory while
+	// the request is queued. net/http only notices an HTTP/1 client hanging
+	// up if the request body is being read, or has been. Zero uses
+	// DefaultMaxBufferedBody; negative leaves bodies unread until delivery.
 	MaxBufferedBody int64
+	// MaxSpool bounds the temporary files, for all requests together, that
+	// hold the rest of larger bodies. When they are full, reading ahead stops,
+	// and a client hanging up goes unnoticed until delivery. Zero uses
+	// DefaultMaxSpool; negative uses no files.
+	MaxSpool int64
 	// Transport carries requests to the router; nil uses a default that
 	// speaks HTTP/2 to the router for gRPC calls.
 	Transport http.RoundTripper
@@ -94,6 +99,7 @@ type Server struct {
 	router  *url.URL
 	proxy   *httputil.ReverseProxy
 	maxBody int64
+	disk    *diskBudget
 	log     *slog.Logger
 	reg     *prometheus.Registry
 	ready   atomic.Bool
@@ -122,6 +128,9 @@ func New(o Options) (*Server, error) {
 	if o.MaxBufferedBody == 0 {
 		o.MaxBufferedBody = DefaultMaxBufferedBody
 	}
+	if o.MaxSpool == 0 {
+		o.MaxSpool = DefaultMaxSpool
+	}
 	if o.Transport == nil {
 		o.Transport = newRouterTransport(o.RouterURL)
 	}
@@ -130,6 +139,7 @@ func New(o Options) (*Server, error) {
 		queues:  map[string]bool{},
 		deflt:   o.Queues[0],
 		maxBody: o.MaxBufferedBody,
+		disk:    &diskBudget{max: o.MaxSpool, log: o.Log},
 		log:     o.Log,
 		reg:     o.Registry,
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -252,20 +262,29 @@ func spec(r *http.Request, actor sched.ActorRef) (sched.Spec, error) {
 	return sp, nil
 }
 
-// buffer reads a small request body into memory so that the connection can
-// be watched for the client hanging up while the request is queued.
+// readsAhead reports whether r's body has to be read while r is queued for a
+// client that hangs up to be noticed. An HTTP/2 stream reports its own
+// cancellation; only HTTP/1 needs this.
+func (s *Server) readsAhead(r *http.Request) bool {
+	return r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody && s.maxBody >= 0
+}
+
+// buffer reads a body known to be small into memory. Others are spooled.
 func (s *Server) buffer(r *http.Request) error {
-	// An HTTP/2 stream reports its own cancellation; only HTTP/1 needs this.
-	if r.ProtoMajor != 1 || r.Body == nil || r.Body == http.NoBody || r.ContentLength <= 0 || r.ContentLength > s.maxBody {
+	if !s.readsAhead(r) || r.ContentLength <= 0 || r.ContentLength > s.maxBody {
 		return nil
 	}
 	buf, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}
-	r.Body = io.NopCloser(bytes.NewReader(buf))
+	r.Body = bufferedBody{bytes.NewReader(buf)}
 	return nil
 }
+
+type bufferedBody struct{ *bytes.Reader }
+
+func (bufferedBody) Close() error { return nil }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	actor, ok := ParseTargetActor(r.Header.Get(TargetActorHeader))
@@ -300,8 +319,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lease, err := s.sched.Acquire(r.Context(), queue, sp)
+	lease, r, finish, err := s.awaitTurn(w, r, queue, sp)
+	defer finish()
 	if lease == nil {
+		finish()
 		code, outcome, msg := describe(actor, err)
 		s.requests.WithLabelValues(queue, outcome).Inc()
 		w.Header().Set(QueueHeader, queue)
@@ -323,7 +344,45 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = withHTTP2(r)
 	}
+	// An actor may answer before the upload ends. Without this, net/http holds
+	// the answer back until it has read the rest. HTTP/2 needs no asking.
+	http.NewResponseController(w).EnableFullDuplex()
 	s.proxy.ServeHTTP(w, r)
+}
+
+// awaitTurn queues r until it may be delivered, reading its body ahead if need
+// be. It returns the request to deliver. finish must be called once that is
+// done, and may be called again.
+func (s *Server) awaitTurn(w http.ResponseWriter, r *http.Request, queue string, sp sched.Spec) (*sched.Lease, *http.Request, func(), error) {
+	ticket, err := s.sched.Submit(queue, sp)
+	if err != nil {
+		return nil, r, func() {}, err
+	}
+	// A body that buffer has read is not the connection's any more.
+	if _, buffered := r.Body.(bufferedBody); buffered || !s.readsAhead(r) {
+		lease, err := ticket.Wait(r.Context())
+		return lease, r, func() {}, err
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	body := newSpool(w, r, s.maxBody, s.disk, cancel)
+	finish := sync.OnceFunc(func() {
+		body.finish()
+		cancel()
+	})
+	lease, err := ticket.Wait(ctx)
+	if lease == nil {
+		return nil, r, finish, err
+	}
+	if ctx.Err() != nil {
+		// The client left just as its turn came.
+		lease.Release()
+		return nil, r, finish, ctx.Err()
+	}
+	body.deliver()
+	// A copy: the server goes on using the original.
+	r = r.WithContext(ctx)
+	r.Body = body
+	return lease, r, finish, nil
 }
 
 // statusClientClosedRequest is the de facto code for a client that hung up.

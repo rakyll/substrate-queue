@@ -43,7 +43,8 @@ func run(log *slog.Logger) error {
 		listen      = flag.String("listen", ":8080", "address serving actor requests")
 		adminListen = flag.String("admin-listen", ":9090", "address serving /healthz, /readyz, /metrics and /statusz")
 		routerURL   = flag.String("router-url", "http://atenet-router.ate-system.svc", "Substrate router to deliver requests through")
-		maxBody     = flag.Int64("max-buffered-body", gateway.DefaultMaxBufferedBody, "largest request body, in bytes, buffered while queued; larger bodies are streamed at dispatch (-1 buffers nothing)")
+		maxBody     = flag.Int64("max-buffered-body", gateway.DefaultMaxBufferedBody, "how much of a request body, in bytes, is kept in memory while the request is queued (-1 leaves bodies unread until delivery)")
+		maxSpool    = flag.Int64("max-spool", gateway.DefaultMaxSpool, "total size, in bytes, of the temporary files holding the rest of larger bodies while requests are queued; they go in $TMPDIR (-1 uses no files)")
 		redisURL    = flag.String("redis-url", os.Getenv("ATEQUEUE_REDIS_URL"), "Redis for standby instances and for suspending actors left running by a crash, as redis://[user:password@]host:port[/db] or rediss://...; prefer the ATEQUEUE_REDIS_URL environment variable when the URL carries a password (default: none)")
 		tlsCert     = flag.String("tls-cert", "", "certificate for serving actor requests over TLS (default: cleartext HTTP/1.1 and HTTP/2)")
 		tlsKey      = flag.String("tls-key", "", "key for --tls-cert")
@@ -138,6 +139,7 @@ func run(log *slog.Logger) error {
 		Queues:          queueNames,
 		RouterURL:       router,
 		MaxBufferedBody: *maxBody,
+		MaxSpool:        *maxSpool,
 		Log:             log,
 	})
 	if err != nil {
