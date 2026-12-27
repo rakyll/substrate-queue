@@ -1,246 +1,69 @@
 # atequeue
 
-A priority queuing gateway for [Agent Substrate](../substrate).
+A priority queuing gateway for [Agent Substrate](https://github.com/agent-substrate/substrate).
 
-Substrate multiplexes many mostly-idle actors onto a few worker pods. Its router
-resumes an actor when a request arrives, but it does not decide *which*
-request gets the next free worker pod, and it leaves suspending the actor to
-someone else. `atequeue` sits in front of the router and does both:
-
-1. **accepts** an HTTP request addressed to an actor and puts it in a queue;
-2. when the queue's policy says it is that actor's turn, **resumes** the actor
-   (`ResumeActor` on ate-api);
-3. **delivers** the request through the Substrate router and returns the
-   response;
-4. once the actor has nothing left to do, **suspends** it (`SuspendActor`),
-   freeing its worker pod for the next actor in line.
+Substrate multiplexes many mostly-idle actors onto a few worker pods, but it
+does not decide which request gets the next free pod, and it leaves suspending
+actors to someone else. `atequeue` sits in front of Substrate's router and does
+both. It queues each request, resumes the actor when its turn comes, delivers
+the request, and suspends the actor once it has nothing left to do.
 
 ```
 client ──HTTP──▶ atequeue ──HTTP──▶ atenet-router ──▶ actor
                     │  ▲
      ResumeActor /  │  │  queued requests, results,
      SuspendActor   ▼  ▼  activation journal
-                 ate-api   Redis
+                 ate-api   Redis (optional)
 ```
 
-## How it schedules
+## Quick start
 
-Each queue has one run queue, shared by all of its workers and ordered by the
-queue's policy, and a fixed number of workers. A worker whose queue is empty
-takes work from another queue.
-
-Workers have no queue of their own, and stealing takes one actor at a time,
-always the victim queue's best. That keeps policy order exact. Scheduling
-costs microseconds and resuming an actor costs far more, so the shared queue
-is not the bottleneck.
-
-Two similar words mean different things here. A **worker** is atequeue's: a
-scheduling loop that keeps one actor resumed at a time. A **worker pod** is
-Substrate's: the Kubernetes pod an actor runs in while resumed.
-
-[`docs/index.html`](docs/index.html) is a simulator of this scheduler that runs
-in a browser: open the file and pick a scenario.
-
-A worker runs a loop: take the best-ranked actor, resume it, hand out its
-requests, release it, repeat. Requests are ranked individually, and an actor
-ranks as its best request.
-
-* **Queues own workers.** `workers` is the number of actors a queue may keep
-  resumed on its own account. Size the total to the Substrate worker pool.
-* **Idle workers steal.** A worker whose queue is empty runs another queue's best
-  actor, trying victims in random order. A queue with no `workers` runs only on
-  borrowed ones.
-* **Owners get their worker back.** An actor on a borrowed worker gives it up at
-  the next request boundary once the worker's own queue has work.
-* **Nobody starves.** Every 61st pick steals first, so a queue that only
-  borrows still makes progress against a lender that is never idle.
-* **One activation, many requests.** Requests for an actor that is already
-  resumed are delivered on the same activation, one at a time. The actor is
-  suspended as soon as it has none left, or as soon as another actor's request
-  outranks its next one. Every activation serves at least one request.
-* **An exhausted Substrate worker pool is backpressure, not an error.** When
-  `ResumeActor` reports no free worker pod, the queue stops resuming and probes
-  with a single resume after an exponential backoff (50ms to 1s). Queued
-  requests keep their place.
-
-### Policies
-
-Each queue has one ordering policy.
-
-| `policy` | Order |
-| --- | --- |
-| `fifo` (default) | arrival order |
-| `priority` | highest `ate-queue-priority` first, arrival order within a priority |
-
-Priority is strict: under a steady stream of high-priority requests, a
-low-priority one waits until `maxWait` and gets a 504.
-
-Adding one means implementing `sched.Policy` (a name and a rank function) and
-listing it in `sched.NewPolicy`.
-
-## Try it locally
-
-`cmd/fakesubstrate` stands in for ate-api and the router, with a Substrate worker pool
-of fixed size. `./demo.sh` runs a guided tour against it; by hand:
+`./demo.sh` runs a guided tour against `fakesubstrate`, a local stand-in for
+Substrate. By hand:
 
 ```sh
-go build -o bin/ ./cmd/...
+make build
 
 bin/fakesubstrate -workers 2 &
 bin/atequeue --config config.example.yaml \
   --router-url http://127.0.0.1:7080 \
   --ateapi-address 127.0.0.1:7443 --ateapi-insecure &
 
-# resume → deliver → suspend
 curl -i -H 'ate-target-actor: demo/a' http://127.0.0.1:8080/hello
-
-# queue state
-curl -s http://127.0.0.1:9090/statusz
+curl -s http://127.0.0.1:9090/statusz   # queue state
 ```
 
-Add `--redis-url redis://127.0.0.1:6379` to persist durable requests.
+To watch the scheduler work, open the simulator,
+[`docs/index.html`](docs/index.html), in a browser.
 
-## Sending requests
+## Scheduling
 
-Send the request you would send to the Substrate router to atequeue instead.
+Each queue has an ordering policy and a number of **workers**. A worker is a
+scheduling loop that keeps one actor resumed at a time; it is not a Substrate
+**worker pod**, which is where the actor runs.
 
-| Request header | Meaning |
+* A worker takes the actor with the best-ranked request, resumes it, and
+  delivers its requests one at a time. It suspends the actor when no requests
+  are left or another actor's request ranks higher.
+* A worker whose queue is empty runs another queue's best actor, and returns to
+  its own queue at the next request boundary once there is work. A queue with
+  no workers runs only on borrowed ones.
+* Every 61st pick tries other queues first, so a queue that only borrows still
+  makes progress.
+* When Substrate has no free worker pod, requests keep their place and the
+  queue retries with backoff (50ms to 1s).
+
+| Policy | Order |
 | --- | --- |
-| `ate-target-actor` | `<atespace>/<actor>`, as for the router. Required. |
-| `ate-queue` | Queue to join. Without it the request joins the first queue in the config. |
-| `ate-queue-priority` | Integer priority from 0 (default) to 9, clamped to that range. Only `priority` queues look at it. |
-| `ate-queue-timeout` | Longest time to wait in the queue: a duration (`1.5s`) or seconds. Can only shorten `maxWait`. |
-| `ate-queue-request-id` | Makes the request durable and idempotent (see below). |
-| `ate-queue-mode: async` | Answer `202` once queued instead of holding the connection. |
+| `fifo` (default) | arrival |
+| `priority` | highest `ate-queue-priority` first, then arrival |
 
-The response carries `ate-queue` (the queue used) and `ate-queue-wait-ms`.
-
-| Status | When |
-| --- | --- |
-| the actor's | delivered |
-| `404` | bad actor reference, unknown queue, or the actor does not exist |
-| `409` | the actor has requests waiting in a different queue (an actor is served from one queue at a time) |
-| `429` | queue full |
-| `503` | the actor could not be resumed, or the gateway is shutting down |
-| `504` | waited longer than `maxWait` / `ate-queue-timeout` |
-
-Clients are not authenticated by atequeue: anyone who can reach it can name
-any queue and any priority. Put it behind whatever authenticates callers
-today.
-
-### HTTP/2 and gRPC
-
-The actor port speaks HTTP/1.1 and HTTP/2 side by side, in the clear (h2c) or
-over TLS with `--tls-cert` / `--tls-key`. gRPC clients connect to it directly
-and name the actor in call metadata:
-
-```go
-conn, _ := grpc.NewClient("atequeue:8080", grpc.WithTransportCredentials(insecure.NewCredentials()))
-ctx := metadata.AppendToOutgoingContext(ctx, "ate-target-actor", "demo/a", "ate-queue-priority", "7")
-resp, err := pb.NewAgentClient(conn).Run(ctx, req)
-```
-
-* Unary, server-streaming, client-streaming and bidirectional calls are all
-  proxied, with trailers. gRPC calls travel to the Substrate router over
-  HTTP/2; other requests use HTTP/1.1, whichever protocol the client used.
-* What the queue has to say arrives as a gRPC status: `RESOURCE_EXHAUSTED`
-  (queue full), `DEADLINE_EXCEEDED` (waited too long), `NOT_FOUND` (bad actor
-  or queue), `ABORTED` (actor busy in another queue), `UNAVAILABLE` (actor
-  could not be resumed, or shutting down), `INVALID_ARGUMENT`.
-* The call's deadline (`grpc-timeout`) bounds its queue wait, and the actor
-  receives what is left of it.
-* A stream keeps its actor resumed, and its worker taken, for as long as it is
-  open, whether or not anything is flowing. An actor is handed one request at
-  a time, so other calls for the same actor wait behind an open stream.
-* gRPC calls cannot be durable: `ate-queue-request-id` and
-  `ate-queue-mode: async` are answered `UNIMPLEMENTED`.
-
-### Streaming requests
-
-A request with neither `ate-queue-request-id` nor `ate-queue-mode` is proxied:
-the body and the response are streamed, with no size limit, and the actor
-stays resumed until the response ends. If the client hangs up while queued,
-the request leaves the queue and its actor is not resumed. (Over HTTP/1, Go
-only notices a client hanging up once the request body has been read, so
-bodies up to `--max-buffered-body` are read at admission; a larger body holds
-its place until dispatch or `maxWait`. HTTP/2 has no such limit.)
-
-These requests live only as long as their connection, so there is nothing to
-persist.
-
-### Durable requests
-
-A request with `ate-queue-request-id` or `ate-queue-mode: async` is
-**durable**: it is stored when admitted, runs whether or not the client stays
-connected, and its result is kept for `persistence.ttl`.
-
-```sh
-# Queue it and return immediately.
-curl -i -H 'ate-target-actor: demo/a' -H 'ate-queue-mode: async' -d '{"task": 1}' \
-  http://127.0.0.1:8080/run
-# HTTP/1.1 202 Accepted
-# Ate-Queue-Request-Id: 5f0c…
-# Location: /_atequeue/requests/5f0c…
-
-# Fetch the result; ?wait= long-polls (up to 1m).
-curl -i 'http://127.0.0.1:8080/_atequeue/requests/5f0c…?wait=30s'
-
-# Cancel while still queued (409 once it is with the actor).
-curl -X DELETE http://127.0.0.1:8080/_atequeue/requests/5f0c…
-```
-
-* `GET /_atequeue/requests/<id>` replays the stored response (status, headers,
-  body) with `ate-queue-outcome: delivered`, or answers `202` with the state
-  (`queued`, `running`) while there is no result. When the queue answered
-  instead of the actor, the outcome says why: `expired`, `canceled`,
-  `resume_failed`, `delivery_failed`, `response_too_large`, `interrupted`.
-* A request ID you choose is an idempotency key. Sending it again attaches to
-  the request in progress or replays its result; the actor sees the request
-  once. Without `async`, the connection is held for the response, and a client
-  that reconnects with the same ID picks up where it left off.
-* Durable requests are buffered, not streamed: bodies up to 1 MiB (else
-  `413`), responses up to 4 MiB, and one delivery may take up to 10 minutes.
-
-## Persistence (Redis)
-
-With `--redis-url` (or `ATEQUEUE_REDIS_URL`, preferable when the URL carries a
-password), atequeue keeps its state in Redis under four keys:
-
-| Key | Contents |
-| --- | --- |
-| `{atequeue}:req:<id>` | a durable request, its state, and finally its result (expires `ttl` after completion) |
-| `{atequeue}:pending` | IDs of unfinished requests, ordered by arrival |
-| `{atequeue}:active` | actors atequeue has resumed and not yet released |
-| `{atequeue}:leader` | the leader lock |
-
-On startup atequeue:
-
-1. takes the **leader lock**. Only one instance schedules at a time; a second
-   one stands by until the lock is released or expires (15s after a crash).
-   Two schedulers would resume and suspend each other's actors.
-2. **releases leftover actors**: any actor the previous process resumed and
-   did not live to suspend.
-3. **re-queues unfinished requests** with their original arrival time, so they
-   keep their rank and their deadline.
-
-A request that was *with its actor* when the process died is completed as
-`interrupted` (503) rather than delivered again, because the actor may already
-have acted on it. Delivery is at-most-once from that point; the client decides
-whether to send it again.
-
-A graceful shutdown (SIGTERM) lets requests already with an actor finish,
-suspends every actor, and leaves queued durable requests in Redis for the next
-process. Queued streaming requests get `503` with `Retry-After`.
-
-Without Redis, durable requests work the same but are kept in memory and do
-not survive a restart, and leftover actors are not tracked.
-
-Stored requests include their headers and bodies. Treat the Redis instance as
-holding whatever your clients send, credentials included.
+Priority is strict: a steady stream of high-priority requests can hold a
+low-priority one back until it times out.
 
 ## Configuration
 
-The whole file ([`config.example.yaml`](config.example.yaml)):
+See [`config.example.yaml`](config.example.yaml).
 
 ```yaml
 persistence:
@@ -248,52 +71,115 @@ persistence:
 
 queues:                # the first queue is the default
   - name: interactive
-    workers: 8         # actors this queue keeps resumed at once (default 0: borrow only)
+    workers: 8         # actors kept resumed at once (default 0: borrow only)
     policy: priority   # fifo (default) or priority
-    maxDepth: 1000     # requests queued before new ones get 429 (default 0: no limit)
-    maxWait: 30s       # time queued before a request gets 504 (default 0: no limit)
+    maxDepth: 1000     # queued requests before 429 (default 0: no limit)
+    maxWait: 30s       # time queued before 504 (default 0: no limit)
 ```
 
-Flags (`atequeue --help`): `--config`, `--listen` (`:8080`), `--admin-listen`
-(`:9090`), `--tls-cert` / `--tls-key`, `--router-url`, `--redis-url`, `--max-buffered-body`,
-`--shutdown-timeout`, and for ate-api: `--ateapi-address`, `--ateapi-ca-file`,
-`--ateapi-server-name`, `--ateapi-client-cert` / `--ateapi-client-key` (mTLS;
-the certificate may be a bundle that also holds the key, as Substrate's pod
-certificates are issued), `--ateapi-token-file` (bearer JWT), `--resume-timeout`,
-`--release-timeout`, `--ateapi-insecure` (local development).
+Keep the total number of `workers` at or below the size of the Substrate worker
+pool. Above it, workers race for free pods and ordering becomes approximate.
 
-## Operating it
+Run `atequeue --help` for flags, including TLS and ate-api credentials.
 
-The admin port serves `/healthz`, `/readyz` (503 while draining), `/statusz`
-(JSON snapshot of every queue) and `/metrics` (Prometheus):
+## Sending requests
 
-| Metric | |
+Send atequeue the request you would send to the Substrate router.
+
+| Request header | Meaning |
 | --- | --- |
-| `atequeue_requests_total{queue,outcome}` | requests by how they ended |
-| `atequeue_queue_wait_seconds{queue}` | time queued before reaching the actor |
-| `atequeue_queue_depth{queue}` | requests queued |
-| `atequeue_actors_runnable{queue}`, `atequeue_actors_running{queue}` | actors waiting for a worker / holding one |
-| `atequeue_workers{queue,state}` | workers `idle`, `busy`, `lent` (`lingering` is always 0) |
-| `atequeue_capacity_blocked{queue}` | 1 while the Substrate worker pool is exhausted |
-| `atequeue_resumes_total`, `atequeue_releases_total`, `atequeue_resume_failures_total`, `atequeue_release_failures_total`, `atequeue_capacity_blocks_total` | lifecycle calls |
-| `atequeue_yields_total`, `atequeue_borrows_total` | actors preempted for better-ranked work / run on another queue's worker |
+| `ate-target-actor` | `<atespace>/<actor>`. Required. |
+| `ate-queue` | Queue to join. Defaults to the first in the config. |
+| `ate-queue-priority` | 0 (default) to 9. Used by `priority` queues. |
+| `ate-queue-timeout` | Longest time to wait in the queue, as a duration (`1.5s`) or seconds. Can only shorten `maxWait`. |
+| `ate-queue-request-id` | Makes the request [durable](#durable-requests) and idempotent. |
+| `ate-queue-mode: async` | Makes the request durable and answers `202` once it is queued. |
 
-Things to know:
+Responses carry `ate-queue` and `ate-queue-wait-ms`. The status is the actor's,
+unless atequeue answers instead:
 
-* **atequeue owns the lifecycle of the actors it fronts.** It suspends an
-  actor as soon as its own requests are done; traffic that reaches the same
-  actor around atequeue will be cut off by that suspend.
-* **Ordering is exact while workers are the limit.** If the Substrate worker pool runs out
-  before the workers do, the workers race each other for the next free worker pod and
-  the order among the few best-ranked actors is approximate. Keep the sum of
-  `workers` at or below the pool size.
-* **Policy order is exact, and that costs lifecycle calls.** When requests for
-  two actors alternate in rank, each one is a suspend and a resume.
-* **Queues are isolated only by their workers.** Every queue lends idle workers
-  and borrows others'; there is no cap on borrowing beyond the owner taking
-  its worker back.
-* **One active instance.** Standbys are safe with Redis, but they do not share
-  load.
-* **A failed suspend leaves the actor running** (logged, counted in
-  `atequeue_release_failures_total`). With Redis it is retried at the next
-  start.
+| Status | gRPC status | When |
+| --- | --- | --- |
+| `404` | `NOT_FOUND` | bad actor reference, unknown queue, or no such actor |
+| `409` | `ABORTED` | the actor has requests waiting in a different queue |
+| `429` | `RESOURCE_EXHAUSTED` | queue full |
+| `503` | `UNAVAILABLE` | the actor could not be resumed, or atequeue is shutting down |
+| `504` | `DEADLINE_EXCEEDED` | waited too long |
+
+Requests are streamed in both directions unless they are durable. If the client
+disconnects while queued, the request is dropped. Over HTTP/1, a disconnect
+goes unnoticed while a body larger than `--max-buffered-body` is waiting.
+
+**atequeue does not authenticate clients.** Anyone who can reach it can use any
+queue and any priority, so put it behind whatever authenticates callers today.
+
+### gRPC
+
+gRPC clients connect to the same port, in cleartext or over TLS, and set the
+headers above as call metadata. All four call types work.
+
+* The call's deadline also bounds its queue wait.
+* An open stream keeps its actor resumed and its worker taken, and other
+  requests for that actor wait behind it.
+* gRPC calls cannot be durable.
+
+### Durable requests
+
+A durable request runs whether or not the client stays connected, and its
+result is kept for `persistence.ttl`.
+
+```sh
+# Queue it. The response's Location header is the result's URL.
+curl -i -H 'ate-target-actor: demo/a' -H 'ate-queue-mode: async' \
+  -d '{"task": 1}' http://127.0.0.1:8080/run
+
+# Fetch the result, waiting up to 30s (at most 1m).
+curl -i 'http://127.0.0.1:8080/_atequeue/requests/<id>?wait=30s'
+
+# Cancel it, if it is still queued.
+curl -X DELETE http://127.0.0.1:8080/_atequeue/requests/<id>
+```
+
+* Fetching answers `202` until there is a result, then replays the response.
+  `ate-queue-outcome` is `delivered`, or says why the actor's response is
+  missing: `expired`, `canceled`, `resume_failed`, `delivery_failed`,
+  `response_too_large` or `interrupted`.
+* Sending the same `ate-queue-request-id` again attaches to the request in
+  progress or replays its result.
+* Request bodies are limited to 1 MiB, responses to 4 MiB, and a delivery to 10
+  minutes.
+
+## Persistence
+
+Set `--redis-url`, or `ATEQUEUE_REDIS_URL` if the URL carries a password, to
+keep durable requests across restarts. Without it they are held in memory.
+
+* **One instance is active at a time.** Others stand by until its lock is
+  released, or expires 15s after a crash.
+* **On startup**, atequeue suspends actors the previous process left running and
+  re-queues unfinished requests in their original order.
+* **Delivery is at most once.** A request that was with its actor during a crash
+  ends as `interrupted` (503) and is not sent again.
+* **Stored requests include headers and bodies**, so protect Redis as you would
+  the credentials clients send.
+
+## Operations
+
+The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and
+`/metrics` (Prometheus, `atequeue_*`).
+
+* **Send all of an actor's traffic through atequeue.** It suspends an actor when
+  its own requests are done, which cuts off traffic that went around it.
+* **Failed suspends are retried until they succeed**, up to 30s apart. The
+  worker is held meanwhile, because the actor still occupies its pod. Watch
+  `atequeue_release_failures_total`.
+* **On SIGTERM**, requests already with an actor finish and every actor is
+  suspended, within `--shutdown-timeout`. Queued streaming requests get `503`;
+  queued durable ones stay in Redis.
+
+## Development
+
+```sh
+make test        # or test-short
+make benchmark
+```
