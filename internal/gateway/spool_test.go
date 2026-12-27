@@ -115,6 +115,7 @@ func TestSpooledBodyIntact(t *testing.T) {
 				w := newWorld(t)
 				e := start(t, w)
 				e.gw.maxBody, e.gw.disk.max = tc.mem, tc.disk
+				e.gw.disk.grace = time.Hour // refuse nothing
 				unblock := func() {}
 				if tc.wait {
 					unblock = blockWorker(t, w, e)
@@ -148,6 +149,56 @@ func TestSpooledBodyIntact(t *testing.T) {
 				eventually(t, "disk space freed", func() bool { return e.gw.disk.used.Load() == 0 })
 			})
 		}
+	}
+}
+
+// A request that waits is refused when there is no room for its body, even if
+// the client has stalled.
+func TestNoRoomForBody(t *testing.T) {
+	big := string(payload(1 << 20))
+	for name, head := range map[string]string{
+		"declared": "Content-Length: 5000000\r\n\r\n" + big,
+		"chunked":  "Transfer-Encoding: chunked\r\n\r\n100000\r\n" + big + "\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			e := start(t, w)
+			e.gw.disk.max = 0
+			defer blockWorker(t, w, e)()
+			c, err := net.Dial("tcp", strings.TrimPrefix(e.front.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			go fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\n%s: ns/a\r\n%s", TargetActorHeader, head)
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || !resp.Close {
+				t.Errorf("status %d, headers %v", resp.StatusCode, resp.Header)
+			}
+			if d := depth(e); d != 0 {
+				t.Errorf("depth %d, want 0", d)
+			}
+		})
+	}
+}
+
+// A slow resume is not a wait in the queue: the body needs no room.
+func TestNoRoomWhileResuming(t *testing.T) {
+	w := newWorld(t)
+	w.resumeDelay = 500 * time.Millisecond
+	e := start(t, w)
+	e.gw.disk.max, e.gw.disk.grace = 0, 20*time.Millisecond
+	resp, err := post(context.Background(), e, "ns/a", bytes.NewReader(payload(2<<20)), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Errorf("status %d, want 201", resp.StatusCode)
 	}
 }
 

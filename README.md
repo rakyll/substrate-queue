@@ -128,17 +128,14 @@ The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and `/m
 ## Limitations
 
 - **No authentication.** Anyone who can reach atequeue can use any queue and any priority. Put it behind whatever authenticates callers today.
-- **One active instance.** With Redis, extra instances stand by and take over when the active one stops, or 15s after it crashes. They do not share load. Without Redis nothing coordinates instances, so run only one.
-- **All of an actor's traffic must go through atequeue.** It suspends an actor when its own requests are done, which cuts off traffic that went around it.
+- **Redundancy requires Redis.** Only one instance serves requests at a time. With Redis, others can stand by and take over when it stops, or 15s after it crashes. Without Redis, run only one instance.
 - **One request at a time per actor.** An open stream keeps its actor resumed and its place on the pool taken, and other requests for that actor wait behind it.
 - **One queue at a time per actor.** A request for an actor that has requests waiting in a different queue gets `409`.
 - **Priority is strict.** A steady stream of high-priority requests can hold a low-priority one back until it times out, or forever if there is no `maxWait`.
-- **atequeue does not place actors.** Substrate decides where an actor runs. atequeue assumes that it is the queue's pool, and does not check.
 - **Pools are shared evenly only.** There are no weights, and a queue cannot reserve part of a pool. Give it a pool of its own instead.
 - **Ordering is approximate when a pool is fuller than it looks.** If actors that atequeue does not manage run on the same pool, or an actor needs more CPU or memory than a worker has left, resumes are refused and retried, and the best-ranked actor may not go first.
-- **Autoscaling needs its own signal.** atequeue does not resume actors beyond the size of the pool, so refused resumes will not show the backlog. Scale on `atequeue_queue_depth`, and note that nothing runs while a pool has no workers.
 - **Requests live only as long as their connection.** If a client disconnects or atequeue restarts, its request is lost and the client has to send it again.
-- **Some HTTP/1 disconnects can go unnoticed.** Request bodies are read while they wait, into memory and then into temporary files. Once those files take up `--max-spool` (1 GiB by default), a client that hangs up while a large body is waiting keeps its place in the queue.
+- **Large uploads can be refused.** Request bodies are kept while they wait, in memory and then in temporary files. Once those files take up `--max-spool` (1 GiB by default), a request that has to wait with a larger body gets a 429 and has to be sent again.
 
 ## Roadmap
 

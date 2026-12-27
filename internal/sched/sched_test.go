@@ -721,6 +721,48 @@ func TestResumeFailureFailsActorRequests(t *testing.T) {
 	}
 }
 
+// Refuse spares a request whose actor is being resumed for it, but not those
+// waiting for a worker or behind it.
+func TestRefuse(t *testing.T) {
+	lc := newFakeLC()
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
+	lc.gate = make(chan struct{})
+	sub := func(name string) *Ticket {
+		tk, err := s.Submit("q", Spec{Actor: ref(name)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	next := sub("a")
+	waitFor(t, func() bool { return stats(s, "q").Running == 1 })
+	behind, other := sub("a"), sub("b")
+	no := errors.New("no")
+	if next.Refuse(no) {
+		t.Error("refused a request whose turn had come")
+	}
+	for _, tk := range []*Ticket{behind, other} {
+		if !tk.Refuse(no) {
+			t.Error("did not refuse a waiting request")
+		}
+		if _, err := tk.Wait(context.Background()); err != no {
+			t.Errorf("err = %v", err)
+		}
+	}
+	close(lc.gate)
+	l, err := next.Wait(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Refuse(no) {
+		t.Error("refused a granted request")
+	}
+	l.Release()
+	if st := stats(s, "q"); st.Rejected != 2 || st.Depth != 0 {
+		t.Errorf("stats = %+v", st)
+	}
+}
+
 func TestCancelWhileQueued(t *testing.T) {
 	lc := newFakeLC()
 	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})

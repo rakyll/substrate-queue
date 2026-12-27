@@ -21,7 +21,8 @@ import (
 type spool struct {
 	src    io.Reader
 	rc     *http.ResponseController
-	cancel func() // called when src fails
+	cancel func()      // called when src fails
+	refuse func() bool // see newSpool
 	memMax int64
 	disk   *diskBudget
 
@@ -35,7 +36,8 @@ type spool struct {
 	tail     []byte
 	off      int64 // how much of them Read has returned
 	err      error // how src ended
-	stop     bool  // no more reading ahead
+	stop     bool  // the wait is over: no more reading ahead
+	full     bool  // no room to read ahead
 	closed   bool
 	// pumping and reading are set while the pump runs and while Read reads
 	// from src. They are never both in src.
@@ -44,10 +46,13 @@ type spool struct {
 
 // diskBudget bounds the bytes all spools together keep on disk.
 type diskBudget struct {
-	max  int64
-	used atomic.Int64
-	log  *slog.Logger
-	warn sync.Once
+	max int64
+	// grace is how often to try refusing a request without room for its body, and
+	// how long it is first given to be delivered.
+	grace time.Duration
+	used  atomic.Int64
+	log   *slog.Logger
+	warn  sync.Once
 }
 
 func (b *diskBudget) reserve(n int64) bool {
@@ -60,16 +65,18 @@ func (b *diskBudget) reserve(n int64) bool {
 
 func (b *diskBudget) failed(err error) {
 	b.warn.Do(func() {
-		b.log.Warn("cannot keep waiting request bodies on disk; clients that hang up with large ones go unnoticed", "err", err)
+		b.log.Warn("cannot keep waiting request bodies on disk; waiting requests with large ones are refused", "err", err)
 	})
 }
 
 // newSpool starts reading r's body. cancel is called if the client goes away
-// before the end of it. The caller must call finish before its handler
-// returns, and before it answers the request itself.
-func newSpool(w http.ResponseWriter, r *http.Request, memMax int64, disk *diskBudget, cancel func()) *spool {
+// before the end of it. With no room for more of the body that would go
+// unnoticed, so refuse is called to turn the request away; as long as it
+// returns false it is called again, until deliver. The caller must call finish
+// before its handler returns, and before it answers the request itself.
+func newSpool(w http.ResponseWriter, r *http.Request, memMax int64, disk *diskBudget, cancel func(), refuse func() bool) *spool {
 	s := &spool{
-		src: r.Body, rc: http.NewResponseController(w), cancel: cancel,
+		src: r.Body, rc: http.NewResponseController(w), cancel: cancel, refuse: refuse,
 		memMax: memMax, disk: disk, pumping: true,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -82,7 +89,7 @@ func (s *spool) pump() {
 	defer copyBuffers{}.Put(buf)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for !s.stop && s.err == nil {
+	for !s.stop && !s.full && s.err == nil {
 		s.mu.Unlock()
 		n, err := s.src.Read(buf)
 		s.mu.Lock()
@@ -99,6 +106,15 @@ func (s *spool) pump() {
 	}
 	s.pumping = false
 	s.cond.Broadcast()
+	// Once the body has been read to its end net/http watches the connection.
+	for s.full && s.err == nil {
+		s.mu.Unlock()
+		time.Sleep(s.disk.grace)
+		s.mu.Lock()
+		if s.stop || s.refuse() {
+			return
+		}
+	}
 }
 
 // keepLocked stores p. When there is no room for more it stops the pump.
@@ -109,7 +125,7 @@ func (s *spool) keepLocked(p []byte) {
 	}
 	if !s.writeLocked(p) {
 		s.tail = append([]byte(nil), p...)
-		s.stop = true
+		s.full = true
 	}
 }
 

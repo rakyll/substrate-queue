@@ -359,6 +359,21 @@ func (t *Ticket) Wait(ctx context.Context) (*Lease, error) {
 // returns.
 func (t *Ticket) Cancel() bool { return t.s.abandon(t.r, context.Canceled) }
 
+// Refuse takes the request out of the queue, failing it with err, unless its
+// turn has come: it is granted, or next for an actor a worker is resuming. It
+// reports whether it did. That turn may yet be lost for lack of capacity.
+func (t *Ticket) Refuse(err error) bool {
+	s, r := t.s, t.r
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a := r.actor; r.index < 0 || a.state == actorRunning && a.inflight == 0 && a.head() == r {
+		return false
+	}
+	r.actor.q.stats.Rejected++
+	s.failLocked(r, err)
+	return true
+}
+
 func (s *Scheduler) enqueue(queueName string, spec Spec) (*Request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

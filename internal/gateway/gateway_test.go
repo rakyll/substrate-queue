@@ -22,9 +22,10 @@ import (
 
 // world is a fake Substrate: a lifecycle and the router in front of actors.
 type world struct {
-	mu      sync.Mutex
-	running map[string]bool
-	events  []string
+	resumeDelay time.Duration
+	mu          sync.Mutex
+	running     map[string]bool
+	events      []string
 	// hold, when non-nil, blocks actors from answering until closed.
 	hold chan struct{}
 	// arrived receives the actor name as each request reaches an actor.
@@ -44,6 +45,7 @@ func newWorld(t *testing.T) *world {
 }
 
 func (w *world) Resume(_ context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
+	time.Sleep(w.resumeDelay)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Name == "missing" {

@@ -79,9 +79,9 @@ type Options struct {
 	// DefaultMaxBufferedBody; negative leaves bodies unread until delivery.
 	MaxBufferedBody int64
 	// MaxSpool bounds the temporary files, for all requests together, that
-	// hold the rest of larger bodies. When they are full, reading ahead stops,
-	// and a client hanging up goes unnoticed until delivery. Zero uses
-	// DefaultMaxSpool; negative uses no files.
+	// hold the rest of larger bodies. A request that has to wait when there is
+	// no room for its body is refused, as its client hanging up would go
+	// unnoticed. Zero uses DefaultMaxSpool; negative uses no files.
 	MaxSpool int64
 	// Transport carries requests to the router; nil uses a default that
 	// speaks HTTP/2 to the router for gRPC calls.
@@ -139,7 +139,7 @@ func New(o Options) (*Server, error) {
 		queues:  map[string]bool{},
 		deflt:   o.Queues[0],
 		maxBody: o.MaxBufferedBody,
-		disk:    &diskBudget{max: o.MaxSpool, log: o.Log},
+		disk:    &diskBudget{max: o.MaxSpool, grace: refuseGrace, log: o.Log},
 		log:     o.Log,
 		reg:     o.Registry,
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -326,6 +326,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code, outcome, msg := describe(actor, err)
 		s.requests.WithLabelValues(queue, outcome).Inc()
 		w.Header().Set(QueueHeader, queue)
+		if errors.Is(err, errNoRoom) {
+			// Answer without waiting for the rest of the body.
+			http.NewResponseController(w).EnableFullDuplex()
+			w.Header().Set("Connection", "close")
+		}
 		fail(w, r, code, msg)
 		return
 	}
@@ -364,7 +369,8 @@ func (s *Server) awaitTurn(w http.ResponseWriter, r *http.Request, queue string,
 		return lease, r, func() {}, err
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	body := newSpool(w, r, s.maxBody, s.disk, cancel)
+	refuse := func() bool { return ticket.Refuse(errNoRoom) }
+	body := newSpool(w, r, s.maxBody, s.disk, cancel, refuse)
 	finish := sync.OnceFunc(func() {
 		body.finish()
 		cancel()
@@ -385,6 +391,12 @@ func (s *Server) awaitTurn(w http.ResponseWriter, r *http.Request, queue string,
 	return lease, r, finish, nil
 }
 
+// errNoRoom fails a request that has to wait but whose body cannot be kept.
+var errNoRoom = errors.New("no room for the request body")
+
+// refuseGrace is short, but enough for requests that hardly have to wait.
+const refuseGrace = 100 * time.Millisecond
+
 // statusClientClosedRequest is the de facto code for a client that hung up.
 const statusClientClosedRequest = 499
 
@@ -395,6 +407,8 @@ func describe(actor sched.ActorRef, err error) (int, string, string) {
 	switch {
 	case errors.Is(err, sched.ErrQueueFull):
 		return http.StatusTooManyRequests, "rejected", "queue full"
+	case errors.Is(err, errNoRoom):
+		return http.StatusTooManyRequests, "rejected", "no room to hold the request body while it waits"
 	case errors.Is(err, sched.ErrEvicted):
 		return http.StatusServiceUnavailable, "evicted", "displaced from the queue by higher-ranked requests"
 	case errors.Is(err, sched.ErrExpired):
