@@ -1,16 +1,19 @@
 // Package sched schedules requests onto Substrate actors.
 //
-// An actor with pending requests is the runnable unit. A worker is the right
-// to keep one actor resumed: it takes the best-ranked actor off a run queue,
-// resumes it, delivers its requests and releases it again. Each queue owns a
-// fixed number of workers and one run queue, shared by those workers and
-// ordered by the queue's policy. A worker whose queue is empty steals the best
-// actor of another queue, in random victim order, and gives the actor up as
-// soon as its own queue has work. Every FairnessTick-th pick a worker steals
-// first, so a queue that only ever borrows is not starved by a busy lender.
+// An actor with pending requests is the runnable unit. Every queue runs on a
+// worker pool, and each pool has as many workers as it can hold actors. A
+// worker is the right to keep one actor resumed: it takes the best-ranked
+// actor off a run queue, resumes it, delivers its requests and releases it
+// again. Each queue has one run queue, ordered by the queue's policy.
 //
-// Workers have no queue of their own, and stealing takes one actor at a time,
-// always the victim queue's best. A shared run queue keeps policy order exact.
+// Queues on the same pool share its workers evenly. A worker picks from the
+// waiting queue with the fewest actors running, and an actor gives its worker
+// up when that lets a waiting queue catch up with its own. A queue that is
+// alone on a busy pool uses all of it. Queues on different pools never affect
+// each other.
+//
+// Workers have no queue of their own: a shared run queue keeps policy order
+// exact.
 package sched
 
 import (
@@ -43,12 +46,13 @@ const (
 // Lifecycle moves actors on and off worker pods. Implementations apply their own
 // timeouts and must be safe for concurrent use.
 type Lifecycle interface {
-	// Resume returns once the actor is running. release is how the actor
-	// will be released afterwards, for implementations that keep track of
-	// what they have resumed. Wrap ErrCapacity when no worker pod is available
+	// Resume returns once the actor is running. pool is the worker pool it
+	// is expected to run on, and release is how it will be released
+	// afterwards, for implementations that keep track of what they have
+	// resumed. Wrap ErrCapacity when no worker pod is available
 	// and ErrRetry when the actor is mid-transition; any other error fails
 	// the actor's queued requests.
-	Resume(ctx context.Context, actor ActorRef, release ReleaseMode) error
+	Resume(ctx context.Context, actor ActorRef, pool string, release ReleaseMode) error
 	// Release suspends or pauses the actor. Wrap ErrRetry for a failure worth
 	// another attempt.
 	Release(ctx context.Context, actor ActorRef, mode ReleaseMode) error
@@ -101,13 +105,9 @@ const (
 // QueueConfig describes one queue.
 type QueueConfig struct {
 	Name string
-	// Workers is how many actors the queue may keep resumed on its own account.
-	// A queue with no workers runs only on workers it borrows.
-	Workers int
-	// Sharable lets the queue's idle workers run other queues' actors.
-	Sharable bool
-	// Borrow lets other queues' idle workers run this queue's actors.
-	Borrow bool
+	// Pool is the worker pool the queue's actors run on. Queues naming the
+	// same pool share it.
+	Pool string
 	// Policy ranks the queue's requests.
 	Policy Policy
 	// MaxDepth caps queued requests; 0 means no cap.
@@ -132,9 +132,9 @@ type QueueConfig struct {
 // Config describes a Scheduler.
 type Config struct {
 	Queues []QueueConfig
-	// FairnessTick makes every n-th pick of a lending worker steal before it
-	// looks at its own queue. Defaults to 61.
-	FairnessTick int
+	// PoolSizes is how many actors each pool can hold to begin with; a pool
+	// that is not listed starts empty. SetPoolSize changes it later.
+	PoolSizes map[string]int
 	// ResumeRetryBudget bounds retries of a resume failing with ErrRetry.
 	ResumeRetryBudget time.Duration
 	// CapacityBackoffMin and CapacityBackoffMax bound the pause between
@@ -184,6 +184,7 @@ func (r *Request) before(o *Request) bool {
 // QueueStats is a point-in-time view of one queue.
 type QueueStats struct {
 	Name   string
+	Pool   string
 	Policy string
 	// Depth is the number of queued requests.
 	Depth int
@@ -191,8 +192,6 @@ type QueueStats struct {
 	Runnable int
 	// Running is the number of the queue's actors holding a worker.
 	Running int
-	// Workers counts the queue's own workers by what they are doing.
-	Workers, WorkersIdle, WorkersLingering, WorkersLent int
 	// CapacityBlocked is true while resumes are held back after ErrCapacity.
 	CapacityBlocked bool
 
@@ -201,6 +200,16 @@ type QueueStats struct {
 	Releases, ReleaseFailures                               uint64
 	// Yields counts actors released with requests still queued.
 	Yields uint64
-	// Borrows counts activations of this queue's actors on another queue's worker.
-	Borrows uint64
+}
+
+// PoolStats is a point-in-time view of one worker pool.
+type PoolStats struct {
+	Name string
+	// Size is how many actors the pool can hold.
+	Size int
+	// Workers is the number of workers. It exceeds Size for a while after the
+	// pool shrinks, until enough workers are done with their actors.
+	Workers int
+	// Idle workers have no actor. Lingering ones keep an idle actor warm.
+	Idle, Lingering int
 }

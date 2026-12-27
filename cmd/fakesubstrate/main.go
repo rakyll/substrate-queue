@@ -1,6 +1,6 @@
 // Command fakesubstrate stands in for Agent Substrate when trying atequeue on
 // a laptop. It serves the two pieces atequeue talks to: the ate-api lifecycle
-// RPCs (resume, suspend, pause) over a worker pool of fixed size, and a router
+// RPCs (resume, suspend, pause, list workers) over a worker pool of fixed size, and a router
 // that answers requests for actors that are currently resumed, over HTTP/1.1,
 // HTTP/2 and gRPC (the standard health service).
 //
@@ -34,6 +34,7 @@ type fake struct {
 	ateapipb.UnimplementedControlServer
 
 	workers       int
+	pool          string
 	resumeLatency time.Duration
 	releaseDelay  time.Duration
 	workLatency   time.Duration
@@ -71,6 +72,23 @@ func (f *fake) ResumeActor(_ context.Context, in *ateapipb.ResumeActorRequest) (
 	time.Sleep(f.resumeLatency)
 	f.event("resumed", k)
 	return &ateapipb.ResumeActorResponse{Resumed: true}, nil
+}
+
+// ListWorkers reports a pool of f.workers workers that hold one actor each.
+func (f *fake) ListWorkers(context.Context, *ateapipb.ListWorkersRequest) (*ateapipb.ListWorkersResponse, error) {
+	namespace, name, _ := strings.Cut(f.pool, "/")
+	resp := &ateapipb.ListWorkersResponse{}
+	for range f.workers {
+		resp.Workers = append(resp.Workers, &ateapipb.Worker{
+			WorkerNamespace: namespace,
+			WorkerPool:      name,
+			Status: &ateapipb.WorkerStatus{
+				State:    ateapipb.WorkerState_WORKER_STATE_ACTIVE,
+				Capacity: &ateapipb.WorkerResources{Actors: 1},
+			},
+		})
+	}
+	return resp, nil
 }
 
 func (f *fake) release(verb string, ref *ateapipb.ObjectRef) {
@@ -136,6 +154,7 @@ func main() {
 	routerAddr := flag.String("router-listen", "127.0.0.1:7080", "address of the fake router")
 	f := &fake{running: map[string]bool{}, served: map[string]int{}}
 	flag.IntVar(&f.workers, "workers", 2, "size of the worker pool")
+	flag.StringVar(&f.pool, "worker-pool", "default/workers", "<namespace>/<name> of the worker pool")
 	flag.DurationVar(&f.resumeLatency, "resume-latency", 300*time.Millisecond, "time a resume takes")
 	flag.DurationVar(&f.releaseDelay, "release-latency", 200*time.Millisecond, "time a suspend or pause takes")
 	flag.DurationVar(&f.workLatency, "work-latency", 500*time.Millisecond, "time an actor takes to answer a request")

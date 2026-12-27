@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	defaultFairnessTick       = 61
 	defaultResumeRetryBudget  = 5 * time.Second
 	defaultCapacityBackoffMin = 50 * time.Millisecond
 	defaultCapacityBackoffMax = time.Second
@@ -35,6 +34,7 @@ type Scheduler struct {
 	mu     sync.Mutex
 	queues []*queue
 	byName map[string]*queue
+	pools  []*pool
 	// actors holds every actor that has queued or in-flight requests.
 	actors map[ActorRef]*actor
 	seq    uint64
@@ -76,20 +76,36 @@ func (a *actor) poke() {
 	}
 }
 
+// pool is a Substrate worker pool and the workers that keep actors on it.
+type pool struct {
+	name   string
+	size   int
+	queues []*queue
+	// workers holds every worker that has not retired.
+	workers map[*worker]struct{}
+	// idle holds the parked workers.
+	idle []*worker
+	// waking counts workers taken off idle that have not picked yet.
+	waking int
+	// lingering holds the workers keeping an idle actor warm.
+	lingering map[*worker]struct{}
+	// picks numbers the picks made, to order queues by their last one.
+	picks uint64
+}
+
 type queue struct {
-	cfg QueueConfig
+	cfg  QueueConfig
+	pool *pool
 	// runq holds the queue's runnable actors, best head request first. Every
 	// actor in it needs a resume before it can be served.
 	runq    *iheap[*actor]
 	depth   int
-	workers []*worker
-	// idle holds the queue's parked workers.
-	idle []*worker
-	// lingering holds the queue's workers keeping an idle actor warm.
-	lingering map[*worker]struct{}
-	running   int
-	gate      gate
-	stats     QueueStats
+	running int
+	// lastPick is when a worker last took one of the queue's actors, as a
+	// value of pool.picks.
+	lastPick uint64
+	gate     gate
+	stats    QueueStats
 }
 
 // gate holds back resumes for a queue whose last resume found no capacity.
@@ -104,13 +120,12 @@ type gate struct {
 }
 
 type worker struct {
-	s  *Scheduler
-	q  *queue
-	id int
+	s    *Scheduler
+	pool *pool
 	// wake unparks the worker, or cuts its linger short.
 	wake chan struct{}
-	tick int
-	cur  *actor
+	// woken is set while the worker counts towards pool.waking.
+	woken bool
 	// probe is set while the worker's resume is the gate's probe.
 	probe bool
 }
@@ -128,8 +143,6 @@ type Lease struct {
 	Queue string
 	// Wait is how long the request was queued.
 	Wait time.Duration
-	// Borrowed is true if the actor runs on another queue's worker.
-	Borrowed bool
 
 	once    sync.Once
 	release func()
@@ -146,9 +159,6 @@ func Validate(cfg Config) error {
 
 // normalize checks cfg and fills in its defaults.
 func normalize(cfg Config) (Config, error) {
-	if cfg.FairnessTick <= 0 {
-		cfg.FairnessTick = defaultFairnessTick
-	}
 	if cfg.ResumeRetryBudget <= 0 {
 		cfg.ResumeRetryBudget = defaultResumeRetryBudget
 	}
@@ -166,7 +176,6 @@ func normalize(cfg Config) (Config, error) {
 	cfg.Queues = queues
 
 	seen := map[string]bool{}
-	totalWorkers, lenders := 0, 0
 	for i := range cfg.Queues {
 		qc := &cfg.Queues[i]
 		if err := normalizeQueue(qc); err != nil {
@@ -176,18 +185,6 @@ func normalize(cfg Config) (Config, error) {
 			return cfg, fmt.Errorf("queue %q configured twice", qc.Name)
 		}
 		seen[qc.Name] = true
-		totalWorkers += qc.Workers
-		if qc.Workers > 0 && qc.Sharable {
-			lenders++
-		}
-	}
-	if totalWorkers == 0 {
-		return cfg, errors.New("no queue has any workers")
-	}
-	for _, qc := range cfg.Queues {
-		if qc.Workers == 0 && (!qc.Borrow || lenders == 0) {
-			return cfg, fmt.Errorf("queue %q has no workers and nothing to borrow from", qc.Name)
-		}
 	}
 	return cfg, nil
 }
@@ -213,11 +210,17 @@ func New(cfg Config, lc Lifecycle, log *slog.Logger) (*Scheduler, error) {
 		actors: map[ActorRef]*actor{},
 	}
 	for _, qc := range cfg.Queues {
-		q := &queue{
-			cfg:       qc,
-			lingering: map[*worker]struct{}{},
-			stats:     QueueStats{Name: qc.Name, Policy: qc.Policy.Name(), Workers: qc.Workers},
+		pl := s.pool(qc.Pool)
+		if pl == nil {
+			pl = &pool{name: qc.Pool, workers: map[*worker]struct{}{}, lingering: map[*worker]struct{}{}}
+			s.pools = append(s.pools, pl)
 		}
+		q := &queue{
+			cfg:   qc,
+			pool:  pl,
+			stats: QueueStats{Name: qc.Name, Pool: qc.Pool, Policy: qc.Policy.Name()},
+		}
+		pl.queues = append(pl.queues, q)
 		q.runq = newHeap(
 			func(a, b *actor) bool { return a.head().before(b.head()) },
 			func(a *actor, i int) { a.index = i },
@@ -226,27 +229,59 @@ func New(cfg Config, lc Lifecycle, log *slog.Logger) (*Scheduler, error) {
 		s.byName[qc.Name] = q
 	}
 
-	id := 0
-	for _, q := range s.queues {
-		for range q.cfg.Workers {
-			p := &worker{s: s, q: q, id: id, wake: make(chan struct{}, 1)}
-			id++
-			q.workers = append(q.workers, p)
-			s.wg.Add(1)
-			go p.run()
-		}
+	for _, pl := range s.pools {
+		s.SetPoolSize(pl.name, cfg.PoolSizes[pl.name])
 	}
 	return s, nil
+}
+
+func (s *Scheduler) pool(name string) *pool {
+	for _, pl := range s.pools {
+		if pl.name == name {
+			return pl
+		}
+	}
+	return nil
+}
+
+// SetPoolSize tells the scheduler how many actors a pool can hold. A pool that
+// grew gets more workers at once. One that shrank loses idle workers first; a
+// worker with an actor retires when it is done with it. Pools that no queue
+// uses are ignored.
+func (s *Scheduler) SetPoolSize(name string, size int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl := s.pool(name)
+	if pl == nil || s.closed {
+		return
+	}
+	pl.size = max(size, 0)
+	for len(pl.workers) < pl.size {
+		p := &worker{s: s, pool: pl, wake: make(chan struct{}, 1)}
+		pl.workers[p] = struct{}{}
+		s.wg.Add(1)
+		go p.run()
+	}
+	for excess := len(pl.workers) - pl.size; excess > 0; excess-- {
+		if p := pl.popIdle(); p != nil {
+			p.signal()
+		} else if !pl.kickLingerer() {
+			break
+		}
+	}
 }
 
 func normalizeQueue(qc *QueueConfig) error {
 	if qc.Name == "" {
 		return errors.New("queue with no name")
 	}
+	if qc.Pool == "" {
+		return fmt.Errorf("queue %q: no worker pool", qc.Name)
+	}
 	if qc.Policy == nil {
 		return fmt.Errorf("queue %q: no policy", qc.Name)
 	}
-	if qc.Workers < 0 || qc.MaxDepth < 0 || qc.MaxDepthPerActor < 0 || qc.Concurrency < 0 ||
+	if qc.MaxDepth < 0 || qc.MaxDepthPerActor < 0 || qc.Concurrency < 0 ||
 		qc.MaxWaitDur < 0 || qc.TimeSliceDur < 0 || qc.IdleWaitDur < 0 {
 		return fmt.Errorf("queue %q: negative setting", qc.Name)
 	}
@@ -479,72 +514,43 @@ func (s *Scheduler) eligibleLocked(q *queue) bool {
 	return !q.gate.tripped || !time.Now().Before(q.gate.until)
 }
 
-// wakeLocked finds a worker for q's waiting work: one of q's parked workers, a
-// parked worker of a queue that lends, or failing those a worker that is only
-// keeping an idle actor warm.
+// wakeLocked finds a worker for q's waiting work: a parked one, or failing that
+// one that is only keeping an idle actor warm.
 func (s *Scheduler) wakeLocked(q *queue) {
 	if !s.eligibleLocked(q) {
 		return
 	}
-	if p := q.popIdle(); p != nil {
+	if p := q.pool.popIdle(); p != nil {
 		p.signal()
 		return
 	}
-	lenders := s.lendersLocked(q)
-	for _, t := range lenders {
-		if p := t.popIdle(); p != nil {
-			p.signal()
-			return
-		}
-	}
-	if q.kickLingerer() {
-		return
-	}
-	for _, t := range lenders {
-		if t.kickLingerer() {
-			return
-		}
-	}
+	q.pool.kickLingerer()
 }
 
-// lendersLocked returns the queues whose workers may run q's actors, in random
-// order.
-func (s *Scheduler) lendersLocked(q *queue) []*queue {
-	if !q.cfg.Borrow {
-		return nil
-	}
-	var out []*queue
-	for _, t := range s.queues {
-		if t != q && t.cfg.Sharable && len(t.workers) > 0 {
-			out = append(out, t)
-		}
-	}
-	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
-	return out
-}
-
-func (q *queue) popIdle() *worker {
-	n := len(q.idle)
+func (pl *pool) popIdle() *worker {
+	n := len(pl.idle)
 	if n == 0 {
 		return nil
 	}
-	p := q.idle[n-1]
-	q.idle = q.idle[:n-1]
+	p := pl.idle[n-1]
+	pl.idle = pl.idle[:n-1]
+	p.woken = true
+	pl.waking++
 	return p
 }
 
-func (q *queue) removeIdle(p *worker) {
-	for i, x := range q.idle {
+func (pl *pool) removeIdle(p *worker) {
+	for i, x := range pl.idle {
 		if x == p {
-			q.idle = append(q.idle[:i], q.idle[i+1:]...)
+			pl.idle = append(pl.idle[:i], pl.idle[i+1:]...)
 			return
 		}
 	}
 }
 
-func (q *queue) kickLingerer() bool {
-	for p := range q.lingering {
-		delete(q.lingering, p)
+func (pl *pool) kickLingerer() bool {
+	for p := range pl.lingering {
+		delete(pl.lingering, p)
 		p.signal()
 		return true
 	}
@@ -556,65 +562,41 @@ func (s *Scheduler) takeLocked(p *worker, q *queue) *actor {
 	a, _ := q.runq.pop()
 	a.state = actorRunning
 	q.running++
-	p.cur = a
+	q.pool.picks++
+	q.lastPick = q.pool.picks
 	if q.gate.tripped {
 		p.probe = true
 		q.gate.probing = true
-	}
-	if q != p.q {
-		q.stats.Borrows++
 	}
 	// Whoever finds work passes the word on while there is more.
 	s.wakeLocked(q)
 	return a
 }
 
-// stealLocked takes an actor from another queue, trying victims in random
-// order.
-func (s *Scheduler) stealLocked(p *worker) *actor {
-	n := len(s.queues)
-	off := rand.IntN(n)
-	for i := range n {
-		v := s.queues[(off+i)%n]
-		if v == p.q || !v.cfg.Borrow || !s.eligibleLocked(v) {
+// pickLocked chooses p's next actor: the best one of the waiting queue with the
+// fewest actors running, and among equals the one picked from longest ago.
+func (s *Scheduler) pickLocked(p *worker) *actor {
+	var best *queue
+	for _, q := range p.pool.queues {
+		if !s.eligibleLocked(q) {
 			continue
 		}
-		return s.takeLocked(p, v)
-	}
-	return nil
-}
-
-// pickLocked chooses p's next actor: its own queue's best, else a stolen one.
-// Every FairnessTick-th pick steals first.
-func (s *Scheduler) pickLocked(p *worker) *actor {
-	p.tick++
-	sharable := p.q.cfg.Sharable
-	if sharable && p.tick%s.cfg.FairnessTick == 0 {
-		if a := s.stealLocked(p); a != nil {
-			return a
+		if best == nil || q.running < best.running || (q.running == best.running && q.lastPick < best.lastPick) {
+			best = q
 		}
 	}
-	if s.eligibleLocked(p.q) {
-		return s.takeLocked(p, p.q)
+	if best == nil {
+		return nil
 	}
-	if sharable {
-		return s.stealLocked(p)
-	}
-	return nil
+	return s.takeLocked(p, best)
 }
 
-// workWaitingLocked reports whether any actor that p could run is queued,
-// including behind a capacity gate: releasing p's actor is what frees the
+// workWaiting reports whether any actor that could run on pl is queued,
+// including behind a capacity gate: releasing an actor is what frees the
 // capacity such work is waiting for.
-func (s *Scheduler) workWaitingLocked(p *worker) bool {
-	if p.q.runq.len() > 0 {
-		return true
-	}
-	if !p.q.cfg.Sharable {
-		return false
-	}
-	for _, v := range s.queues {
-		if v != p.q && v.cfg.Borrow && v.runq.len() > 0 {
+func (pl *pool) workWaiting() bool {
+	for _, q := range pl.queues {
+		if q.runq.len() > 0 {
 			return true
 		}
 	}
@@ -636,24 +618,29 @@ func (p *worker) run() {
 }
 
 // findRunnable blocks until p has an actor to run. It returns nil once the
-// scheduler is closed.
+// scheduler is closed or the pool has shrunk and has a worker too many.
 func (p *worker) findRunnable() *actor {
 	s := p.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for {
-		if s.closed {
+		if s.closed || len(p.pool.workers) > p.pool.size {
+			delete(p.pool.workers, p)
 			return nil
 		}
 		if a := s.pickLocked(p); a != nil {
 			return a
 		}
-		p.q.idle = append(p.q.idle, p)
+		p.pool.idle = append(p.pool.idle, p)
 		s.mu.Unlock()
 		<-p.wake
 		s.mu.Lock()
 		// A stale wake-up leaves p on the idle list.
-		p.q.removeIdle(p)
+		p.pool.removeIdle(p)
+		if p.woken {
+			p.woken = false
+			p.pool.waking--
+		}
 	}
 }
 
@@ -674,7 +661,7 @@ func (p *worker) resume(a *actor) bool {
 		}
 		s.mu.Unlock()
 
-		err := s.lc.Resume(s.ctx, a.ref, q.cfg.Release)
+		err := s.lc.Resume(s.ctx, a.ref, q.cfg.Pool, q.cfg.Release)
 
 		s.mu.Lock()
 		switch {
@@ -750,13 +737,7 @@ func (s *Scheduler) probeFailedLocked(p *worker, q *queue) {
 		s.wakeLocked(q)
 	})
 	// Workers keeping idle actors warm are sitting on the capacity q needs.
-	for range len(q.lingering) {
-		q.kickLingerer()
-	}
-	for _, t := range s.lendersLocked(q) {
-		for range len(t.lingering) {
-			t.kickLingerer()
-		}
+	for q.pool.kickLingerer() {
 	}
 }
 
@@ -777,7 +758,6 @@ func (s *Scheduler) probeAbandonedLocked(p *worker, q *queue) {
 func (s *Scheduler) parkLocked(p *worker, a *actor) {
 	q := a.q
 	q.running--
-	p.cur = nil
 	if s.closed {
 		s.failAllLocked(a, ErrClosed)
 	}
@@ -808,7 +788,7 @@ func (p *worker) serve(a *actor) {
 		yield := served && s.shouldYieldLocked(p, a, now.Sub(start))
 		if !yield {
 			for a.inflight < q.cfg.Concurrency && a.pending.len() > 0 {
-				s.grantLocked(p, a, now)
+				s.grantLocked(a, now)
 				served = true
 				lingerUntil = time.Time{}
 			}
@@ -825,7 +805,7 @@ func (p *worker) serve(a *actor) {
 		}
 
 		// Idle. Keep the actor warm for a while if nobody needs the worker.
-		if q.cfg.IdleWaitDur == 0 || s.closed || s.workWaitingLocked(p) {
+		if q.cfg.IdleWaitDur == 0 || s.closed || p.pool.workWaiting() || len(p.pool.workers) > p.pool.size {
 			s.mu.Unlock()
 			return
 		}
@@ -837,7 +817,7 @@ func (p *worker) serve(a *actor) {
 			s.mu.Unlock()
 			return
 		}
-		p.q.lingering[p] = struct{}{}
+		p.pool.lingering[p] = struct{}{}
 		s.mu.Unlock()
 
 		t := time.NewTimer(left)
@@ -849,42 +829,45 @@ func (p *worker) serve(a *actor) {
 		t.Stop()
 
 		s.mu.Lock()
-		delete(p.q.lingering, p)
+		delete(p.pool.lingering, p)
 		s.mu.Unlock()
 	}
 }
 
 // shouldYieldLocked reports whether a should stop taking requests so that its
-// worker can go to other work. An actor on a borrowed worker yields as soon as
-// the worker's own queue has work. Otherwise it yields once its time slice is
-// up and its queue holds an actor whose next request ranks ahead of its own.
+// worker can go to other work. Once its time slice is up it yields to an actor
+// of its own queue whose next request ranks ahead of its own, and to another
+// queue on the pool that has fallen behind.
 func (s *Scheduler) shouldYieldLocked(p *worker, a *actor, held time.Duration) bool {
-	if a.pending.len() == 0 {
+	q := a.q
+	// A worker on its way will take the waiting work.
+	if a.pending.len() == 0 || held < q.cfg.TimeSliceDur || p.pool.waking > 0 {
 		return false
 	}
-	if a.q != p.q && p.q.runq.len() > 0 {
+	if other, ok := q.runq.peek(); ok && other.head().before(a.head()) {
 		return true
 	}
-	if held < a.q.cfg.TimeSliceDur {
-		return false
-	}
-	if other, ok := a.q.runq.peek(); ok {
-		return other.head().before(a.head())
+	for _, v := range p.pool.queues {
+		// Handing a worker over must leave the queues more even than before,
+		// or they would pass it back and forth. A queue with nothing running
+		// gets its turn regardless.
+		if v != q && s.eligibleLocked(v) && (v.running == 0 || v.running+1 < q.running) {
+			return true
+		}
 	}
 	return false
 }
 
 // grantLocked hands a's best request to its caller.
-func (s *Scheduler) grantLocked(p *worker, a *actor, now time.Time) {
+func (s *Scheduler) grantLocked(a *actor, now time.Time) {
 	q := a.q
 	r, _ := a.pending.pop()
 	q.depth--
 	a.inflight++
 	q.stats.Granted++
 	r.lease = &Lease{
-		Queue:    q.cfg.Name,
-		Wait:     now.Sub(r.Enqueued),
-		Borrowed: q != p.q,
+		Queue: q.cfg.Name,
+		Wait:  now.Sub(r.Enqueued),
 		release: func() {
 			s.mu.Lock()
 			a.inflight--
@@ -1006,7 +989,9 @@ func (s *Scheduler) Drain() {
 		if q.gate.timer != nil {
 			q.gate.timer.Stop()
 		}
-		for _, p := range q.workers {
+	}
+	for _, pl := range s.pools {
+		for p := range pl.workers {
 			p.signal()
 		}
 	}
@@ -1042,15 +1027,21 @@ func (s *Scheduler) Stats() []QueueStats {
 		st.Depth = q.depth
 		st.Runnable = q.runq.len()
 		st.Running = q.running
-		st.WorkersIdle = len(q.idle)
-		st.WorkersLingering = len(q.lingering)
-		for _, p := range q.workers {
-			if p.cur != nil && p.cur.q != q {
-				st.WorkersLent++
-			}
-		}
 		st.CapacityBlocked = q.gate.tripped
 		out = append(out, st)
+	}
+	return out
+}
+
+// PoolStats returns a snapshot of every pool, in configuration order.
+func (s *Scheduler) PoolStats() []PoolStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]PoolStats, 0, len(s.pools))
+	for _, pl := range s.pools {
+		out = append(out, PoolStats{
+			Name: pl.name, Size: pl.size, Workers: len(pl.workers), Idle: len(pl.idle), Lingering: len(pl.lingering),
+		})
 	}
 	return out
 }

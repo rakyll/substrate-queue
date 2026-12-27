@@ -435,7 +435,7 @@ func (s *Server) AdminHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		enc.Encode(map[string]any{"queues": s.sched.Stats()})
+		enc.Encode(map[string]any{"queues": s.sched.Stats(), "pools": s.sched.PoolStats()})
 	})
 	return mux
 }

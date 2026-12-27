@@ -3,9 +3,12 @@ package substrate
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +27,8 @@ type fakeAPI struct {
 	mu    sync.Mutex
 	calls []string
 	err   error
+	// pages are the pages ListWorkers returns.
+	pages [][]*ateapipb.Worker
 }
 
 func (f *fakeAPI) record(call string, ref *ateapipb.ObjectRef) error {
@@ -54,6 +59,39 @@ func (f *fakeAPI) PauseActor(_ context.Context, in *ateapipb.PauseActorRequest) 
 	return &ateapipb.PauseActorResponse{}, nil
 }
 
+func (f *fakeAPI) ListWorkers(_ context.Context, in *ateapipb.ListWorkersRequest) (*ateapipb.ListWorkersResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	n := 0
+	if in.GetPageToken() != "" {
+		n, _ = strconv.Atoi(in.GetPageToken())
+	}
+	resp := &ateapipb.ListWorkersResponse{}
+	if n < len(f.pages) {
+		resp.Workers = f.pages[n]
+	}
+	if n+1 < len(f.pages) {
+		resp.NextPageToken = strconv.Itoa(n + 1)
+	}
+	return resp, nil
+}
+
+func (f *fakeAPI) set(err error, pages ...[]*ateapipb.Worker) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err, f.pages = err, pages
+}
+
+func testWorker(namespace, pool string, state ateapipb.WorkerState, actors int32) *ateapipb.Worker {
+	return &ateapipb.Worker{
+		WorkerNamespace: namespace, WorkerPool: pool,
+		Status: &ateapipb.WorkerStatus{State: state, Capacity: &ateapipb.WorkerResources{Actors: actors}},
+	}
+}
+
 func serve(t *testing.T) (*fakeAPI, *Client) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -78,7 +116,7 @@ func TestLifecycleCalls(t *testing.T) {
 	api, c := serve(t)
 	ctx := context.Background()
 	a := sched.ActorRef{Atespace: "ns", Name: "a"}
-	if err := c.Resume(ctx, a, sched.ReleaseSuspend); err != nil {
+	if err := c.Resume(ctx, a, "ns/pool", sched.ReleaseSuspend); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(ctx, a, sched.ReleaseSuspend); err != nil {
@@ -109,7 +147,7 @@ func TestResumeErrorClasses(t *testing.T) {
 		{codes.PermissionDenied, false, false},
 	} {
 		api.err = status.Error(tc.code, "boom")
-		err := c.Resume(context.Background(), a, sched.ReleaseSuspend)
+		err := c.Resume(context.Background(), a, "ns/pool", sched.ReleaseSuspend)
 		if errors.Is(err, sched.ErrCapacity) != tc.capacity || errors.Is(err, sched.ErrRetry) != tc.retry {
 			t.Errorf("%s: classified as %v", tc.code, err)
 		}
@@ -146,5 +184,57 @@ func TestDialRefusesCredentialsInTheClear(t *testing.T) {
 	}
 	if _, err := Dial(Options{Addr: "localhost:1", TokenFile: filepath.Join(t.TempDir(), "missing")}); err == nil {
 		t.Error("Dial accepted a missing token file")
+	}
+}
+
+func TestPoolSizes(t *testing.T) {
+	api, c := serve(t)
+	const active, draining = ateapipb.WorkerState_WORKER_STATE_ACTIVE, ateapipb.WorkerState_WORKER_STATE_DRAINING
+	api.set(nil,
+		[]*ateapipb.Worker{testWorker("ns", "a", active, 1), testWorker("ns", "a", draining, 1), testWorker("other", "a", active, 1)},
+		[]*ateapipb.Worker{testWorker("ns", "a", active, 1), testWorker("ns", "big", active, 4)},
+	)
+	got, err := c.PoolSizes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int{"ns/a": 2, "other/a": 1, "ns/big": 4}; !maps.Equal(got, want) {
+		t.Errorf("sizes = %v, want %v", got, want)
+	}
+}
+
+// Changes are reported as they happen, and an unreachable control plane does
+// not shrink a pool.
+func TestWatchPools(t *testing.T) {
+	api, c := serve(t)
+	w := testWorker("ns", "a", ateapipb.WorkerState_WORKER_STATE_ACTIVE, 1)
+	api.set(nil, []*ateapipb.Worker{w, w})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sizes := make(chan int, 10)
+	c.WatchPools(ctx, 5*time.Millisecond, []string{"ns/a"}, func(_ string, n int) { sizes <- n }, slog.New(slog.DiscardHandler))
+	select {
+	case n := <-sizes:
+		if n != 2 {
+			t.Fatalf("first size = %d, want 2", n)
+		}
+	default:
+		t.Fatal("WatchPools returned before reporting the pool")
+	}
+
+	api.set(status.Error(codes.Unavailable, "down"))
+	select {
+	case n := <-sizes:
+		t.Fatalf("size %d reported while ate-api is down", n)
+	case <-time.After(50 * time.Millisecond):
+	}
+	api.set(nil, []*ateapipb.Worker{w, w, w})
+	select {
+	case n := <-sizes:
+		if n != 3 {
+			t.Errorf("size after recovery = %d, want 3", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no size reported after recovery")
 	}
 }

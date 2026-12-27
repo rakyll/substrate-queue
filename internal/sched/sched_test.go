@@ -31,7 +31,7 @@ func newFakeLC() *fakeLC {
 	return &fakeLC{running: map[ActorRef]bool{}, attempts: map[ActorRef]int{}}
 }
 
-func (f *fakeLC) Resume(ctx context.Context, a ActorRef, _ ReleaseMode) error {
+func (f *fakeLC) Resume(ctx context.Context, a ActorRef, _ string, _ ReleaseMode) error {
 	f.mu.Lock()
 	gate := f.gate
 	f.mu.Unlock()
@@ -109,11 +109,17 @@ func mustPolicy(t *testing.T, name string) Policy {
 	return p
 }
 
+// size is a single pool, "p", that holds n actors.
+func size(n int) map[string]int { return map[string]int{"p": n} }
+
 func newSched(t *testing.T, lc Lifecycle, cfg Config) *Scheduler {
 	t.Helper()
 	for i := range cfg.Queues {
 		if cfg.Queues[i].Policy == nil {
 			cfg.Queues[i].Policy = mustPolicy(t, "fifo")
+		}
+		if cfg.Queues[i].Pool == "" {
+			cfg.Queues[i].Pool = "p"
 		}
 	}
 	s, err := New(cfg, lc, nil)
@@ -214,7 +220,7 @@ func equal(a, b []string) bool {
 
 func TestResumeDeliverSuspend(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	l, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
 	if err != nil {
@@ -251,7 +257,7 @@ func TestPolicyOrder(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.policy, func(t *testing.T) {
 			lc := newFakeLC()
-			s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: mustPolicy(t, tc.policy)}}})
+			s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", Policy: mustPolicy(t, tc.policy)}}})
 
 			blocker, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker")})
 			if err != nil {
@@ -278,7 +284,7 @@ func TestNewPolicyErrors(t *testing.T) {
 // Requests for one actor share an activation when nothing else is waiting.
 func TestActorBatching(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 2}}})
+	s := newSched(t, lc, Config{PoolSizes: size(2), Queues: []QueueConfig{{Name: "q"}}})
 
 	out := make(chan result, 3)
 	for i := range 3 {
@@ -315,7 +321,7 @@ func TestReleaseRetriedUntilItSucceeds(t *testing.T) {
 				}
 				return nil
 			}
-			s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+			s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 			out := make(chan result, 2)
 			submit(t, s, "q", Spec{Actor: ref("a")}, "a", out)
@@ -347,7 +353,7 @@ func TestRequestServedWhileReleaseFails(t *testing.T) {
 		}
 		return nil
 	}
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	out := make(chan result, 2)
 	submit(t, s, "q", Spec{Actor: ref("a")}, "first", out)
@@ -367,7 +373,7 @@ func TestRequestServedWhileReleaseFails(t *testing.T) {
 func TestCloseDuringFailingRelease(t *testing.T) {
 	lc := newFakeLC()
 	lc.releaseErr = func(ActorRef) error { return errors.New("ate-api is down") }
-	cfg := Config{Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: mustPolicy(t, "fifo")}}}
+	cfg := Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", Pool: "p", Policy: mustPolicy(t, "fifo")}}}
 	s, err := New(cfg, lc, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +396,7 @@ func TestCloseDuringFailingRelease(t *testing.T) {
 
 func TestConcurrency(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, Concurrency: 2}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", Concurrency: 2}}})
 
 	out := make(chan result, 3)
 	for i := range 3 {
@@ -413,7 +419,7 @@ func TestConcurrency(t *testing.T) {
 // soon as another actor's request ranks ahead of its next one.
 func TestYieldFollowsPolicyOrder(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	out := make(chan result, 4)
 	for _, n := range []string{"a1", "b1", "a2", "b2"} {
@@ -431,7 +437,7 @@ func TestYieldFollowsPolicyOrder(t *testing.T) {
 // A time slice lets a resumed actor drain its own requests first.
 func TestTimeSliceDurBatches(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, TimeSliceDur: time.Minute}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", TimeSliceDur: time.Minute}}})
 
 	out := make(chan result, 4)
 	for _, n := range []string{"a1", "b1", "a2", "b2"} {
@@ -449,7 +455,7 @@ func TestTimeSliceDurBatches(t *testing.T) {
 // An expired time slice hands the worker over even mid-backlog.
 func TestTimeSliceDurExpires(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, TimeSliceDur: 30 * time.Millisecond}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", TimeSliceDur: 30 * time.Millisecond}}})
 
 	out := make(chan result, 3)
 	for _, n := range []string{"a1", "b1", "a2"} {
@@ -463,112 +469,144 @@ func TestTimeSliceDurExpires(t *testing.T) {
 	}
 }
 
-func TestWorkStealing(t *testing.T) {
-	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{
-		{Name: "owner", Workers: 1, Sharable: true},
-		{Name: "guest", Workers: 0, Borrow: true},
-	}})
-
-	l, err := s.Acquire(context.Background(), "guest", Spec{Actor: ref("g")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !l.Borrowed {
-		t.Error("lease not marked borrowed")
-	}
-	if st := stats(s, "owner"); st.WorkersLent != 1 {
-		t.Errorf("owner lent workers = %d, want 1", st.WorkersLent)
-	}
-	l.Release()
-	waitFor(t, func() bool { return lc.count("suspend g") == 1 })
-	if st := stats(s, "guest"); st.Borrows != 1 {
-		t.Errorf("guest borrows = %d, want 1", st.Borrows)
-	}
-}
-
-func TestNoStealingWithoutConsent(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		sharable, borrow bool
-	}{{"owner is not sharable", false, true}, {"guest does not borrow", true, false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			lc := newFakeLC()
-			s := newSched(t, lc, Config{Queues: []QueueConfig{
-				{Name: "owner", Workers: 1, Sharable: tc.sharable},
-				{Name: "guest", Workers: 1, Borrow: tc.borrow},
-			}})
-			// Fill guest's own worker, then queue a second guest actor.
-			held, err := s.Acquire(context.Background(), "guest", Spec{Actor: ref("g1")})
-			if err != nil {
-				t.Fatal(err)
-			}
-			out := make(chan result, 1)
-			submit(t, s, "guest", Spec{Actor: ref("g2")}, "g2", out)
-			select {
-			case <-out:
-				t.Fatal("g2 ran on owner's idle worker")
-			case <-time.After(30 * time.Millisecond):
-			}
-			held.Release()
-			recv(t, out).lease.Release()
-		})
-	}
-}
-
-// A borrowed worker goes back to its owner at the next request boundary, even
-// though the borrower has more requests for the actor it is running.
-func TestOwnerReclaimsLentWorker(t *testing.T) {
-	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{
-		{Name: "owner", Workers: 1, Sharable: true, TimeSliceDur: time.Minute},
-		{Name: "guest", Workers: 0, Borrow: true, TimeSliceDur: time.Minute},
-	}})
-
-	out := make(chan result, 3)
-	submit(t, s, "guest", Spec{Actor: ref("g")}, "g1", out)
-	g1 := recv(t, out)
-	submit(t, s, "guest", Spec{Actor: ref("g")}, "g2", out)
-	submit(t, s, "owner", Spec{Actor: ref("o")}, "o1", out)
-	g1.lease.Release()
-	if got := serveInOrder(t, out, 2); !equal(got, []string{"o1", "g2"}) {
-		t.Errorf("order = %v, want owner's request first", got)
-	}
-}
-
-// A queue with no workers is served on the fairness tick even while the lender's own
-// queue never empties.
-func TestFairnessTick(t *testing.T) {
-	lc := newFakeLC()
-	s := newSched(t, lc, Config{
-		FairnessTick: 3,
-		Queues: []QueueConfig{
-			{Name: "owner", Workers: 1, Sharable: true},
-			{Name: "guest", Workers: 0, Borrow: true},
-		},
-	})
-
-	blocker, err := s.Acquire(context.Background(), "owner", Spec{Actor: ref("blocker")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := make(chan result, 9)
-	submit(t, s, "guest", Spec{Actor: ref("g")}, "g", out)
-	for i := range 8 {
-		n := fmt.Sprintf("o%d", i)
-		submit(t, s, "owner", Spec{Actor: ref(n)}, n, out)
-	}
-	blocker.Release()
-	order := serveInOrder(t, out, 9)
-	pos := -1
-	for i, n := range order {
-		if n == "g" {
-			pos = i
+// hog keeps one request in service and more queued for each of n actors, so
+// that the queue would never give up a worker of its own accord.
+func hog(t *testing.T, s *Scheduler, queue string, n int, stop <-chan struct{}, wg *sync.WaitGroup) {
+	t.Helper()
+	for i := range n {
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					l, err := s.Acquire(context.Background(), queue, Spec{Actor: ref(fmt.Sprint(queue, i))})
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					time.Sleep(time.Millisecond)
+					l.Release()
+				}
+			}()
 		}
 	}
-	if pos < 0 || pos > 2 {
-		t.Errorf("guest served at position %d of %v; want within the first 3 picks", pos, order)
+}
+
+// A queue that is alone on its pool uses all of it. When another queue on the
+// pool gets busy, the two end up with half each.
+func TestQueuesShareAPoolEvenly(t *testing.T) {
+	s := newSched(t, newFakeLC(), Config{PoolSizes: size(4), Queues: []QueueConfig{{Name: "a"}, {Name: "b"}}})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
+
+	hog(t, s, "a", 4, stop, &wg)
+	waitFor(t, func() bool { return stats(s, "a").Running == 4 })
+	hog(t, s, "b", 4, stop, &wg)
+	waitFor(t, func() bool { return stats(s, "a").Running == 2 && stats(s, "b").Running == 2 })
+
+	// The split holds: workers are not passed back and forth.
+	time.Sleep(20 * time.Millisecond)
+	st := s.PoolStats()[0]
+	if st.Size != 4 || st.Workers != 4 {
+		t.Errorf("pool = %+v", st)
 	}
+	for range 50 {
+		if a, b := stats(s, "a").Running, stats(s, "b").Running; a > 3 || b > 3 {
+			t.Fatalf("running a=%d b=%d, want about 2 each", a, b)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// With fewer workers than busy queues, every queue still gets its turns.
+func TestNoQueueStarves(t *testing.T) {
+	s := newSched(t, newFakeLC(), Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "a"}, {Name: "b"}, {Name: "c"}}})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
+	for _, q := range []string{"a", "b", "c"} {
+		hog(t, s, q, 1, stop, &wg)
+	}
+	waitFor(t, func() bool {
+		return stats(s, "a").Granted > 5 && stats(s, "b").Granted > 5 && stats(s, "c").Granted > 5
+	})
+}
+
+func TestPoolsAreSeparate(t *testing.T) {
+	s := newSched(t, newFakeLC(), Config{
+		PoolSizes: map[string]int{"p1": 1, "p2": 1},
+		Queues:    []QueueConfig{{Name: "a", Pool: "p1"}, {Name: "b", Pool: "p2"}},
+	})
+	held, err := s.Acquire(context.Background(), "a", Spec{Actor: ref("a1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan result, 1)
+	submit(t, s, "a", Spec{Actor: ref("a2")}, "a2", out)
+	select {
+	case <-out:
+		t.Fatal("a2 ran on the other pool's idle worker")
+	case <-time.After(30 * time.Millisecond):
+	}
+	l, err := s.Acquire(context.Background(), "b", Spec{Actor: ref("b1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Release()
+	held.Release()
+	recv(t, out).lease.Release()
+}
+
+// Requests wait while the pool is empty, and are served as it grows. When it
+// shrinks, actors that are running finish first.
+func TestSetPoolSize(t *testing.T) {
+	s := newSched(t, newFakeLC(), Config{Queues: []QueueConfig{{Name: "q"}}})
+	out := make(chan result, 4)
+	for _, n := range []string{"a", "b", "c"} {
+		submit(t, s, "q", Spec{Actor: ref(n)}, n, out)
+	}
+	select {
+	case r := <-out:
+		t.Fatalf("%s granted on an empty pool", r.name)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	s.SetPoolSize("unused", 5)
+	s.SetPoolSize("p", 2)
+	first, second := recv(t, out), recv(t, out)
+	if st := stats(s, "q"); st.Running != 2 || st.Runnable != 1 {
+		t.Errorf("stats after growing to 2 = %+v", st)
+	}
+
+	s.SetPoolSize("p", 1)
+	if st := s.PoolStats()[0]; st.Size != 1 || st.Workers != 2 {
+		t.Errorf("pool while both actors run = %+v", st)
+	}
+	first.lease.Release()
+	waitFor(t, func() bool { return s.PoolStats()[0].Workers == 1 })
+	select {
+	case r := <-out:
+		t.Fatalf("%s granted beyond the shrunken pool", r.name)
+	case <-time.After(20 * time.Millisecond):
+	}
+	second.lease.Release()
+	recv(t, out).lease.Release()
+
+	// Idle workers retire at once.
+	waitFor(t, func() bool { return s.PoolStats()[0].Idle == 1 })
+	s.SetPoolSize("p", 0)
+	waitFor(t, func() bool { return s.PoolStats()[0].Workers == 0 })
+	submit(t, s, "q", Spec{Actor: ref("d")}, "d", out)
+	s.SetPoolSize("p", 1)
+	recv(t, out).lease.Release()
 }
 
 // When the pool is full the queue backs off behind a single probe rather than
@@ -579,7 +617,8 @@ func TestCapacityGate(t *testing.T) {
 	s := newSched(t, lc, Config{
 		CapacityBackoffMin: 5 * time.Millisecond,
 		CapacityBackoffMax: 20 * time.Millisecond,
-		Queues:             []QueueConfig{{Name: "q", Workers: 2}},
+		PoolSizes:          size(2),
+		Queues:             []QueueConfig{{Name: "q"}},
 	})
 
 	a, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
@@ -623,7 +662,8 @@ func TestYieldFreesCapacityForHigherPriority(t *testing.T) {
 	s := newSched(t, lc, Config{
 		CapacityBackoffMin: 5 * time.Millisecond,
 		CapacityBackoffMax: 10 * time.Millisecond,
-		Queues:             []QueueConfig{{Name: "q", Workers: 2, Policy: mustPolicy(t, "priority")}},
+		PoolSizes:          size(2),
+		Queues:             []QueueConfig{{Name: "q", Policy: mustPolicy(t, "priority")}},
 	})
 
 	out := make(chan result, 3)
@@ -646,7 +686,7 @@ func TestResumeRetry(t *testing.T) {
 		}
 		return nil
 	}
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 	l, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
 	if err != nil {
 		t.Fatal(err)
@@ -663,7 +703,7 @@ func TestResumeFailureFailsActorRequests(t *testing.T) {
 		}
 		return nil
 	}
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	_, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("missing")})
 	var re *ResumeError
@@ -683,7 +723,7 @@ func TestResumeFailureFailsActorRequests(t *testing.T) {
 
 func TestCancelWhileQueued(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	blocker, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker")})
 	if err != nil {
@@ -707,7 +747,7 @@ func TestCancelWhileQueued(t *testing.T) {
 
 func TestExpiry(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, MaxWaitDur: 30 * time.Millisecond}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", MaxWaitDur: 30 * time.Millisecond}}})
 
 	blocker, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker")})
 	if err != nil {
@@ -734,7 +774,7 @@ func TestExpiry(t *testing.T) {
 func TestOverflow(t *testing.T) {
 	t.Run("reject", func(t *testing.T) {
 		lc := newFakeLC()
-		s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, MaxDepth: 1}}})
+		s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", MaxDepth: 1}}})
 		blocker, _ := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker")})
 		out := make(chan result, 1)
 		submit(t, s, "q", Spec{Actor: ref("a")}, "a", out)
@@ -746,8 +786,8 @@ func TestOverflow(t *testing.T) {
 	})
 	t.Run("evict", func(t *testing.T) {
 		lc := newFakeLC()
-		s := newSched(t, lc, Config{Queues: []QueueConfig{{
-			Name: "q", Workers: 1, MaxDepth: 1, Overflow: OverflowEvict, Policy: mustPolicy(t, "priority"),
+		s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{
+			Name: "q", MaxDepth: 1, Overflow: OverflowEvict, Policy: mustPolicy(t, "priority"),
 		}}})
 		blocker, _ := s.Acquire(context.Background(), "q", Spec{Actor: ref("blocker")})
 		out := make(chan result, 2)
@@ -769,7 +809,7 @@ func TestOverflow(t *testing.T) {
 	})
 	t.Run("per actor", func(t *testing.T) {
 		lc := newFakeLC()
-		s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, MaxDepthPerActor: 1}}})
+		s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", MaxDepthPerActor: 1}}})
 		first, _ := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
 		out := make(chan result, 1)
 		submit(t, s, "q", Spec{Actor: ref("a")}, "a2", out)
@@ -783,7 +823,7 @@ func TestOverflow(t *testing.T) {
 
 func TestIdleWaitDur(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, IdleWaitDur: time.Minute}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", IdleWaitDur: time.Minute}}})
 
 	for range 3 {
 		l, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
@@ -791,7 +831,7 @@ func TestIdleWaitDur(t *testing.T) {
 			t.Fatal(err)
 		}
 		l.Release()
-		waitFor(t, func() bool { return stats(s, "q").WorkersLingering == 1 })
+		waitFor(t, func() bool { return s.PoolStats()[0].Lingering == 1 })
 	}
 	if got := lc.log(); !equal(got, []string{"resume a"}) {
 		t.Fatalf("events = %v, want a single resume", got)
@@ -809,7 +849,7 @@ func TestIdleWaitDur(t *testing.T) {
 
 func TestIdleWaitDurExpires(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, IdleWaitDur: 20 * time.Millisecond}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", IdleWaitDur: 20 * time.Millisecond}}})
 	l, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
 	if err != nil {
 		t.Fatal(err)
@@ -820,9 +860,9 @@ func TestIdleWaitDurExpires(t *testing.T) {
 
 func TestReleaseModes(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{
-		{Name: "pause", Workers: 1, Release: ReleasePause},
-		{Name: "none", Workers: 1, Release: ReleaseNone},
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{
+		{Name: "pause", Release: ReleasePause},
+		{Name: "none", Release: ReleaseNone},
 	}})
 	for _, q := range []string{"pause", "none"} {
 		l, err := s.Acquire(context.Background(), q, Spec{Actor: ref(q)})
@@ -843,7 +883,7 @@ func TestReleaseModes(t *testing.T) {
 // Requests loaded while frozen are all in place before the first pick.
 func TestFreezeThaw(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: mustPolicy(t, "priority")}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q", Policy: mustPolicy(t, "priority")}}})
 	s.Freeze()
 	out := make(chan result, 3)
 	for i, n := range []string{"low", "mid", "high"} {
@@ -862,7 +902,7 @@ func TestFreezeThaw(t *testing.T) {
 
 func TestQueueErrors(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q1", Workers: 1}, {Name: "q2", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(2), Queues: []QueueConfig{{Name: "q1"}, {Name: "q2"}}})
 	if _, err := s.Acquire(context.Background(), "nope", Spec{Actor: ref("a")}); !errors.Is(err, ErrUnknownQueue) {
 		t.Errorf("err = %v, want ErrUnknownQueue", err)
 	}
@@ -879,12 +919,11 @@ func TestQueueErrors(t *testing.T) {
 func TestConfigValidation(t *testing.T) {
 	fifo := mustPolicy(t, "fifo")
 	for name, cfg := range map[string]Config{
-		"no queues":           {},
-		"no workers anywhere": {Queues: []QueueConfig{{Name: "q", Policy: fifo, Borrow: true}}},
-		"duplicate":           {Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: fifo}, {Name: "q", Workers: 1, Policy: fifo}}},
-		"no policy":           {Queues: []QueueConfig{{Name: "q", Workers: 1}}},
-		"stranded queue":      {Queues: []QueueConfig{{Name: "a", Workers: 1, Policy: fifo}, {Name: "b", Policy: fifo, Borrow: true}}},
-		"bad release":         {Queues: []QueueConfig{{Name: "q", Workers: 1, Policy: fifo, Release: "hibernate"}}},
+		"no queues":   {},
+		"no pool":     {Queues: []QueueConfig{{Name: "q", Policy: fifo}}},
+		"duplicate":   {Queues: []QueueConfig{{Name: "q", Pool: "p", Policy: fifo}, {Name: "q", Pool: "p", Policy: fifo}}},
+		"no policy":   {Queues: []QueueConfig{{Name: "q", Pool: "p"}}},
+		"bad release": {Queues: []QueueConfig{{Name: "q", Pool: "p", Policy: fifo, Release: "hibernate"}}},
 	} {
 		if s, err := New(cfg, newFakeLC(), nil); err == nil {
 			s.Close(context.Background())
@@ -895,7 +934,7 @@ func TestConfigValidation(t *testing.T) {
 
 func TestDrain(t *testing.T) {
 	lc := newFakeLC()
-	s := newSched(t, lc, Config{Queues: []QueueConfig{{Name: "q", Workers: 1}}})
+	s := newSched(t, lc, Config{PoolSizes: size(1), Queues: []QueueConfig{{Name: "q"}}})
 
 	inflight, err := s.Acquire(context.Background(), "q", Spec{Actor: ref("a")})
 	if err != nil {
@@ -939,10 +978,11 @@ func TestStress(t *testing.T) {
 	s := newSched(t, lc, Config{
 		CapacityBackoffMin: time.Millisecond,
 		CapacityBackoffMax: 5 * time.Millisecond,
+		PoolSizes:          size(8),
 		Queues: []QueueConfig{
-			{Name: "a", Workers: 4, Sharable: true, Borrow: true, Policy: mustPolicy(t, "priority")},
-			{Name: "b", Workers: 4, Sharable: true, Borrow: true, Policy: mustPolicy(t, "fifo"), Concurrency: 2, TimeSliceDur: time.Millisecond},
-			{Name: "c", Workers: 0, Borrow: true, Policy: mustPolicy(t, "fifo"), IdleWaitDur: time.Millisecond},
+			{Name: "a", Policy: mustPolicy(t, "priority")},
+			{Name: "b", Policy: mustPolicy(t, "fifo"), Concurrency: 2, TimeSliceDur: time.Millisecond},
+			{Name: "c", Policy: mustPolicy(t, "fifo"), IdleWaitDur: time.Millisecond},
 		},
 	})
 

@@ -28,8 +28,8 @@ import (
 
 type nopLC struct{}
 
-func (nopLC) Resume(context.Context, sched.ActorRef, sched.ReleaseMode) error  { return nil }
-func (nopLC) Release(context.Context, sched.ActorRef, sched.ReleaseMode) error { return nil }
+func (nopLC) Resume(context.Context, sched.ActorRef, string, sched.ReleaseMode) error { return nil }
+func (nopLC) Release(context.Context, sched.ActorRef, sched.ReleaseMode) error        { return nil }
 
 const benchActorCount = 256
 
@@ -41,7 +41,7 @@ func benchGateway(b *testing.B, backendURL string) string {
 		b.Fatal(err)
 	}
 	log := slog.New(slog.DiscardHandler)
-	s, err := sched.New(sched.Config{Queues: []sched.QueueConfig{{Name: "main", Workers: 64, Policy: policy}}}, nopLC{}, log)
+	s, err := sched.New(sched.Config{PoolSizes: map[string]int{"p": 64}, Queues: []sched.QueueConfig{{Name: "main", Pool: "p", Policy: policy}}}, nopLC{}, log)
 	if err != nil {
 		b.Fatal(err)
 	}

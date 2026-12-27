@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -23,6 +24,9 @@ import (
 	"github.com/rakyll/substrate-queue/internal/store"
 	"github.com/rakyll/substrate-queue/internal/substrate"
 )
+
+// poolRefresh is how often worker pool sizes are read from Substrate.
+const poolRefresh = time.Minute
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -120,9 +124,12 @@ func run(log *slog.Logger) error {
 		log.Warn("no --redis-url: durable requests are kept in memory and will not survive a restart")
 	}
 
-	var queueNames []string
+	var queueNames, pools []string
 	for _, q := range schedCfg.Queues {
 		queueNames = append(queueNames, q.Name)
+		if !slices.Contains(pools, q.Pool) {
+			pools = append(pools, q.Pool)
+		}
 	}
 	scheduler, err := sched.New(schedCfg, lifecycle, log)
 	if err != nil {
@@ -140,6 +147,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	client.WatchPools(ctx, poolRefresh, pools, scheduler.SetPoolSize, log)
 	requeued, closed, err := gw.Recover(ctx)
 	if err != nil {
 		return fmt.Errorf("recovering stored requests: %w", err)
@@ -170,7 +178,7 @@ func run(log *slog.Logger) error {
 		}()
 	}
 	for _, q := range schedCfg.Queues {
-		log.Info("queue", "name", q.Name, "policy", q.Policy.Name(), "workers", q.Workers)
+		log.Info("queue", "name", q.Name, "policy", q.Policy.Name(), "workerpool", q.Pool)
 	}
 	log.Info("atequeue serving", "listen", *listen, "admin", *adminListen, "router", router.String(), "ateapi", api.Addr)
 

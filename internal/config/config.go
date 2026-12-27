@@ -34,9 +34,9 @@ type Persistence struct {
 // Queue configures one queue.
 type Queue struct {
 	Name string `yaml:"name"`
-	// Workers is how many actors the queue keeps resumed on its own account.
-	// A queue with none runs on workers other queues leave idle.
-	Workers int `yaml:"workers"`
+	// WorkerPool is the Substrate WorkerPool the queue's actors run on.
+	// Queues naming the same pool share it.
+	WorkerPool WorkerPool `yaml:"workerpool"`
 	// Policy is "fifo" (the default) or "priority".
 	Policy string `yaml:"policy"`
 	// MaxDepth caps queued requests; 0 means no cap.
@@ -45,9 +45,23 @@ type Queue struct {
 	MaxWaitDur time.Duration `yaml:"maxWait"`
 }
 
+// WorkerPool names a Kubernetes WorkerPool object.
+type WorkerPool struct {
+	Namespace string `yaml:"namespace"`
+	Name      string `yaml:"name"`
+}
+
+func (p WorkerPool) String() string { return p.Namespace + "/" + p.Name }
+
 // queueName is what a queue may be called: it travels in a header and labels
 // metrics.
 var queueName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,63}$`)
+
+// poolNamespace and poolName are what Kubernetes allows.
+var (
+	poolNamespace = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	poolName      = regexp.MustCompile(`^[a-z0-9]([-.a-z0-9]{0,251}[a-z0-9])?$`)
+)
 
 // Load reads and validates the file at name.
 func Load(name string) (*File, error) {
@@ -79,7 +93,7 @@ func Parse(data []byte) (*File, error) {
 }
 
 // Build turns the file into a scheduler configuration, with the queues in
-// file order. Every queue lends its idle workers and may borrow others'.
+// file order. Pool sizes are not in the file: they come from Substrate.
 func (f *File) Build() (sched.Config, error) {
 	var cfg sched.Config
 	if len(f.Queues) == 0 {
@@ -88,6 +102,12 @@ func (f *File) Build() (sched.Config, error) {
 	for i, q := range f.Queues {
 		if !queueName.MatchString(q.Name) {
 			return cfg, fmt.Errorf("config: queues[%d]: name %q must be 1-63 characters of a-z A-Z 0-9 . _ -", i, q.Name)
+		}
+		if !poolNamespace.MatchString(q.WorkerPool.Namespace) {
+			return cfg, fmt.Errorf("config: queue %q: workerpool.namespace %q is missing or not a Kubernetes name", q.Name, q.WorkerPool.Namespace)
+		}
+		if !poolName.MatchString(q.WorkerPool.Name) {
+			return cfg, fmt.Errorf("config: queue %q: workerpool.name %q is missing or not a Kubernetes name", q.Name, q.WorkerPool.Name)
 		}
 		name := q.Policy
 		if name == "" {
@@ -99,9 +119,7 @@ func (f *File) Build() (sched.Config, error) {
 		}
 		cfg.Queues = append(cfg.Queues, sched.QueueConfig{
 			Name:       q.Name,
-			Workers:    q.Workers,
-			Sharable:   true,
-			Borrow:     true,
+			Pool:       q.WorkerPool.String(),
 			Policy:     policy,
 			MaxDepth:   q.MaxDepth,
 			MaxWaitDur: q.MaxWaitDur,

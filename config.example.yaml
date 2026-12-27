@@ -7,13 +7,18 @@ persistence:
 # such header goes to the first queue listed.
 queues:
   - name: interactive
-    workers: 8         # actors this queue keeps resumed at once
+    workerpool:        # the Substrate WorkerPool its actors run on
+      namespace: default
+      name: workers
     policy: priority   # highest "ate-queue-priority" (0-9) first
     maxDepth: 1000     # requests queued before new ones get 429; 0 = no limit
     maxWait: 30s       # time queued before a request gets 504; 0 = no limit
 
-  # Owns two workers and also runs on interactive's when they are idle.
+  # Shares interactive's pool: half of it each while both are busy, all of it
+  # while the other is quiet.
   - name: batch
-    workers: 2
+    workerpool:
+      namespace: default
+      name: workers
     policy: fifo
     maxWait: 10m

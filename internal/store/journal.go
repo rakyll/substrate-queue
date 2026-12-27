@@ -61,15 +61,15 @@ func NewJournaled(inner sched.Lifecycle, r *Redis, log *slog.Logger) *Journaled 
 // Resume implements sched.Lifecycle. An actor is journaled before it is
 // resumed: an entry for an actor that never started costs one needless
 // release later, while a running actor with no entry would never be released.
-func (j *Journaled) Resume(ctx context.Context, a sched.ActorRef, release sched.ReleaseMode) error {
+func (j *Journaled) Resume(ctx context.Context, a sched.ActorRef, pool string, release sched.ReleaseMode) error {
 	if release == sched.ReleaseNone {
-		return j.inner.Resume(ctx, a, release)
+		return j.inner.Resume(ctx, a, pool, release)
 	}
 	if err := j.redis.addActive(ctx, a, release); err != nil {
 		// Hold the queue back like an exhausted pool until Redis answers.
 		return fmt.Errorf("%w: journaling activation: %v", sched.ErrCapacity, err)
 	}
-	err := j.inner.Resume(ctx, a, release)
+	err := j.inner.Resume(ctx, a, pool, release)
 	if errors.Is(err, sched.ErrCapacity) || errors.Is(err, sched.ErrRetry) {
 		// Definitely not started. Any other failure may have left the actor
 		// running, so its entry stays.

@@ -81,11 +81,16 @@ go build -o bin/ ./cmd/...
 cat >"$TMP/config.yaml" <<'CONFIG'
 queues:
   - name: main
-    workers: 1
+    workerpool:
+      namespace: default
+      name: workers
     policy: priority
     maxDepth: 3
     maxWait: 30s
-  - name: guest      # no workers of its own
+  - name: guest      # shares the pool with main
+    workerpool:
+      namespace: default
+      name: workers
 CONFIG
 note "config:"
 sed 's/^/    /' "$TMP/config.yaml"
@@ -142,7 +147,7 @@ wait $pids
 quiet
 events
 
-bold "5. A queue with no workers runs on another queue's idle worker"
+bold "5. Two queues can share one worker pool"
 curl -s -i -H 'ate-target-actor: demo/visitor' -H 'ate-queue: guest' "$QUEUE/hello" | tr -d '\r' |
   grep -i -E '^HTTP|^ate-queue:|^actor' | sed 's/^/    /'
 quiet
@@ -184,5 +189,5 @@ else
 fi
 
 bold "Queue state (GET $ADMIN/statusz) and counters (GET $ADMIN/metrics)"
-curl -s "$ADMIN/metrics" | grep -E '^atequeue_(requests_total|resumes_total|releases_total|borrows_total)' | sed 's/^/    /'
+curl -s "$ADMIN/metrics" | grep -E '^atequeue_(requests_total|resumes_total|releases_total)' | sed 's/^/    /'
 echo

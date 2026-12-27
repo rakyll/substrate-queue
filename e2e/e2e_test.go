@@ -53,11 +53,16 @@ func run(m *testing.M) int {
 const config = `
 queues:
   - name: main
-    workers: 1
+    workerpool:
+      namespace: default
+      name: workers
     policy: priority
     maxDepth: 3
     maxWait: 30s
   - name: guest
+    workerpool:
+      namespace: default
+      name: workers
 `
 
 // syncBuffer collects a process's output for the failure report.
@@ -257,7 +262,7 @@ func TestRequestLifecycle(t *testing.T) {
 		t.Errorf("events = %v", ev)
 	}
 
-	// A queue with no workers of its own runs on main's idle worker.
+	// guest shares main's worker pool.
 	resp, _, err = s.request(context.Background(), "demo/g", "", "ate-queue", "guest")
 	if err != nil || resp.StatusCode != 200 || resp.Header.Get("ate-queue") != "guest" {
 		t.Errorf("guest queue: %v %v", resp, err)

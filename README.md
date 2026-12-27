@@ -17,7 +17,7 @@ Substrate resumes an actor when a request arrives, but it does not decide which 
 - **Important work goes first.** Give requests a priority from 0 to 9, or keep a queue in arrival order.
 - **Idle actors don't use capacity.** An actor is suspended as soon as its requests are done, which frees its worker pod for the next one.
 - **A full cluster means waiting, not errors.** When there is no free worker pod, requests keep their place in line.
-- **Idle workers help out.** Each queue has its own workers, and lends them to other queues when it has nothing to run.
+- **Queues share worker pools fairly.** Point each queue at a Substrate `WorkerPool`. Queues on the same pool split it evenly when they are busy, and any of them can use all of it when the others are quiet.
 - **Hang up and come back later.** Send a request with `ate-queue-mode: async`, then fetch the result when it is ready. With Redis, queued requests survive restarts.
 
 ## Quick start
@@ -104,12 +104,12 @@ curl -X DELETE http://127.0.0.1:8080/_atequeue/requests/<id>
 
 ## Scheduling
 
-Each queue has an ordering policy and a number of **workers**. A worker is a scheduling loop that keeps one actor resumed at a time; it is not a Substrate **worker pod**, which is where the actor runs.
+Each queue has an ordering policy and runs on a Substrate `WorkerPool`. atequeue keeps as many actors resumed on a pool as its active workers can hold. It reads that number from Substrate once a minute, so it takes up to a minute to notice that a pool has scaled.
 
-- A worker takes the actor with the best-ranked request, resumes it, and delivers its requests one at a time. It suspends the actor when no requests are left or another actor's request ranks higher.
-- A worker whose queue is empty runs another queue's best actor, and returns to its own queue at the next request boundary once there is work. A queue with no workers runs only on borrowed ones.
-- Every 61st pick tries other queues first, so a queue that only borrows still makes progress.
-- When Substrate has no free worker pod, requests keep their place and the queue retries with backoff (50ms to 1s).
+- When the pool has room, atequeue takes the actor with the best-ranked request, resumes it, and delivers its requests one at a time. It suspends the actor when no requests are left or another actor's request in the queue ranks higher.
+- Queues on the same pool share it evenly. Room goes to the waiting queue with the fewest actors running, and a queue that has more than its share gives some back at the next request boundary. A queue on its own can use the whole pool.
+- Queues on different pools do not affect each other.
+- When Substrate has no free worker for an actor, requests keep their place and the queue retries with backoff (50ms to 1s).
 
 | Policy | Order |
 | --- | --- |
@@ -126,13 +126,27 @@ persistence:
 
 queues:                # the first queue is the default
   - name: interactive
-    workers: 8         # actors kept resumed at once (default 0: borrow only)
+    workerpool:        # Substrate WorkerPool the actors run on (required)
+      namespace: default
+      name: workers
     policy: priority   # fifo (default) or priority
     maxDepth: 1000     # queued requests before 429 (default 0: no limit)
     maxWait: 30s       # time queued before 504 (default 0: no limit)
 ```
 
-Keep the total number of `workers` at or below the size of the Substrate worker pool. Run `atequeue --help` for flags, including TLS and ate-api credentials.
+Run `atequeue --help` for flags, including TLS and ate-api credentials. atequeue's identity must be allowed to list workers and to resume and suspend actors.
+
+### Placing actors on the pool
+
+`workerpool` tells atequeue how much room there is, but Substrate chooses where an actor runs. Give the pool a label, and select it with `workerSelector` in the actor's template, or in the actor itself:
+
+```yaml
+workerSelector:
+  matchLabels:
+    pool: interactive
+```
+
+An actor that lands on a different pool is still served, and atequeue logs a warning.
 
 ## Persistence
 
@@ -145,7 +159,7 @@ Set `--redis-url`, or `ATEQUEUE_REDIS_URL` if the URL carries a password, to kee
 
 The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and `/metrics` (Prometheus, `atequeue_*`).
 
-- **Failed suspends are retried until they succeed**, up to 30s apart. The worker is held meanwhile, because the actor still occupies its pod. Watch `atequeue_release_failures_total`.
+- **Failed suspends are retried until they succeed**, up to 30s apart. Its place on the pool is held meanwhile, because the actor is still there. Watch `atequeue_release_failures_total`.
 - **On SIGTERM**, requests already with an actor finish and every actor is suspended, within `--shutdown-timeout`. Queued streaming requests get `503`; queued durable ones stay in Redis.
 
 ## Limitations
@@ -153,13 +167,15 @@ The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and `/m
 - **No authentication.** Anyone who can reach atequeue can use any queue and any priority. Put it behind whatever authenticates callers today.
 - **One active instance.** With Redis, extra instances stand by and take over when the active one stops, or 15s after it crashes. They do not share load. Without Redis nothing coordinates instances, so run only one.
 - **All of an actor's traffic must go through atequeue.** It suspends an actor when its own requests are done, which cuts off traffic that went around it.
-- **One request at a time per actor.** An open stream keeps its actor resumed and its worker taken, and other requests for that actor wait behind it.
+- **One request at a time per actor.** An open stream keeps its actor resumed and its place on the pool taken, and other requests for that actor wait behind it.
 - **One queue at a time per actor.** A request for an actor that has requests waiting in a different queue gets `409`.
 - **Priority is strict.** A steady stream of high-priority requests can hold a low-priority one back until it times out, or forever if there is no `maxWait`.
-- **Running requests are not interrupted.** An important request waits for a worker to finish its current one.
-- **Ordering is approximate when worker pods run out.** If there are more workers than free pods, workers race for them.
+- **Running requests are not interrupted.** An important request waits for a running one to finish.
+- **atequeue does not place actors.** Their `workerSelector` has to match the queue's pool. If it does not, atequeue counts them against the wrong pool.
+- **Pools are shared evenly only.** There are no weights, and a queue cannot reserve part of a pool. Give it a pool of its own instead.
+- **Ordering is approximate when a pool is fuller than it looks.** If actors that atequeue does not manage run on the same pool, or an actor needs more CPU or memory than a worker has left, resumes are refused and retried, and the best-ranked actor may not go first.
 - **Alternating priorities cost resumes.** When requests for different actors alternate in rank, each one can take a suspend and a resume.
-- **Borrowing has no cap.** A queue can use every idle worker, and the owner gets one back only when the current request finishes.
+- **Autoscaling needs its own signal.** atequeue does not resume actors beyond the size of the pool, so refused resumes will not show the backlog. Scale on `atequeue_queue_depth`, and note that nothing runs while a pool has no workers.
 - **Durable requests are buffered.** Request bodies are limited to 1 MiB, responses to 4 MiB, and a delivery to 10 minutes. gRPC calls cannot be durable.
 - **Durable delivery is at most once.** A request that was with its actor during a crash ends as `interrupted` and is not sent again.
 - **Some HTTP/1 disconnects go unnoticed.** If a client hangs up while a body larger than `--max-buffered-body` is waiting, the request keeps its place in the queue.

@@ -46,7 +46,7 @@ func newWorld(t *testing.T) *world {
 	return w
 }
 
-func (w *world) Resume(_ context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
+func (w *world) Resume(_ context.Context, a sched.ActorRef, _ string, _ sched.ReleaseMode) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Name == "missing" {
@@ -104,12 +104,16 @@ func (w *world) setHold(ch chan struct{}) {
 const testConfig = `
 queues:
   - name: main
-    workers: 1
+    workerpool:
+      namespace: ns
+      name: main
     policy: priority
     maxDepth: 2
     maxWait: 10s
   - name: side
-    workers: 1
+    workerpool:
+      namespace: ns
+      name: side
 `
 
 type env struct {
@@ -133,9 +137,7 @@ func start(t *testing.T, w *world, st store.Store, mutate func(*config.File)) *e
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep side's idle worker from stealing main's queued work, so that tests
-	// can watch requests wait.
-	cfg.Queues[1].Sharable = false
+	cfg.PoolSizes = map[string]int{"ns/main": 1, "ns/side": 1}
 	log := slog.New(slog.DiscardHandler)
 	s, err := sched.New(cfg, w, log)
 	if err != nil {
@@ -645,10 +647,10 @@ func TestAdminEndpoints(t *testing.T) {
 	if code, body := get("/metrics"); code != 200 ||
 		!strings.Contains(body, `atequeue_requests_total{outcome="dispatched",queue="main"} 1`) ||
 		!strings.Contains(body, `atequeue_resumes_total{queue="main"} 1`) ||
-		!strings.Contains(body, `atequeue_workers{queue="main",state="idle"}`) {
+		!strings.Contains(body, `atequeue_workers{pool="ns/main",state="idle"}`) {
 		t.Errorf("/metrics = %d\n%s", code, body)
 	}
-	if code, body := get("/statusz"); code != 200 || !strings.Contains(body, `"Name": "main"`) {
+	if code, body := get("/statusz"); code != 200 || !strings.Contains(body, `"Name": "main"`) || !strings.Contains(body, `"Name": "ns/main"`) {
 		t.Errorf("/statusz = %d %s", code, body)
 	}
 	e.gw.SetReady(false)

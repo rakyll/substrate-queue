@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -149,12 +150,97 @@ func withTimeout(ctx context.Context, d time.Duration) (context.Context, context
 	return context.WithTimeout(ctx, d)
 }
 
-// Resume implements sched.Lifecycle.
-func (c *Client) Resume(ctx context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
+// Resume implements sched.Lifecycle. Substrate chooses the pool, from the
+// worker selectors of the actor and its template; an actor that lands
+// elsewhere than on the wanted pool is served all the same, with a warning.
+func (c *Client) Resume(ctx context.Context, a sched.ActorRef, pool string, _ sched.ReleaseMode) error {
 	ctx, cancel := withTimeout(ctx, c.resume)
 	defer cancel()
-	_, err := c.api.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: objectRef(a)})
-	return classifyResume(err)
+	resp, err := c.api.ResumeActor(ctx, &ateapipb.ResumeActorRequest{Actor: objectRef(a)})
+	if err != nil {
+		return classifyResume(err)
+	}
+	if w := resp.GetActor().GetStatus().GetWorkerAssignment(); w != nil {
+		if got := w.GetWorkerNamespace() + "/" + w.GetWorkerPool(); got != pool {
+			slog.Warn("actor runs on a different worker pool than its queue's; check its workerSelector",
+				"actor", a.String(), "pool", got, "want", pool)
+		}
+	}
+	return nil
+}
+
+// PoolSizes returns how many actors each worker pool can hold, counting the
+// workers that accept new ones. Pools are named <namespace>/<name>; a pool with
+// no such workers is absent.
+func (c *Client) PoolSizes(ctx context.Context) (map[string]int, error) {
+	sizes := map[string]int{}
+	req := &ateapipb.ListWorkersRequest{PageSize: 1000}
+	for {
+		resp, err := c.api.ListWorkers(ctx, req)
+		if err != nil {
+			return nil, fmt.Errorf("listing workers: %w", err)
+		}
+		for _, w := range resp.GetWorkers() {
+			if w.GetStatus().GetState() == ateapipb.WorkerState_WORKER_STATE_ACTIVE {
+				sizes[w.GetWorkerNamespace()+"/"+w.GetWorkerPool()] += int(w.GetStatus().GetCapacity().GetActors())
+			}
+		}
+		if resp.GetNextPageToken() == "" {
+			return sizes, nil
+		}
+		req.PageToken = resp.GetNextPageToken()
+	}
+}
+
+// firstReadRetry is short because nothing runs until pool sizes are known.
+const firstReadRetry = 5 * time.Second
+
+// WatchPools reports the size of each of the given pools to set, once before
+// it returns and then every interval until ctx ends. When Substrate cannot be
+// asked, the last known sizes stand; until there are any, it is asked again
+// every firstReadRetry.
+func (c *Client) WatchPools(ctx context.Context, interval time.Duration, pools []string, set func(pool string, size int), log *slog.Logger) {
+	last := map[string]int{}
+	refresh := func() (ok bool) {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		sizes, err := c.PoolSizes(cctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("reading worker pool sizes failed; keeping the last known ones", "err", err)
+			}
+			return false
+		}
+		for _, p := range pools {
+			n := sizes[p]
+			if old, known := last[p]; known && old == n {
+				continue
+			}
+			last[p] = n
+			if n == 0 {
+				log.Warn("worker pool has no active workers; its queues wait", "pool", p)
+			} else {
+				log.Info("worker pool", "pool", p, "size", n)
+			}
+			set(p, n)
+		}
+		return true
+	}
+	known := refresh()
+	go func() {
+		for {
+			wait := interval
+			if !known {
+				wait = min(interval, firstReadRetry)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				known = refresh() || known
+			}
+		}
+	}()
 }
 
 // classifyResume sorts ResumeActor failures the way the atenet router does:

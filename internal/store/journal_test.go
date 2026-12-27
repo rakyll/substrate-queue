@@ -20,7 +20,7 @@ type recLC struct {
 	releaseErr error
 }
 
-func (l *recLC) Resume(_ context.Context, a sched.ActorRef, _ sched.ReleaseMode) error {
+func (l *recLC) Resume(_ context.Context, a sched.ActorRef, _ string, _ sched.ReleaseMode) error {
 	l.calls = append(l.calls, "resume "+a.String())
 	return l.resumeErr
 }
@@ -45,8 +45,8 @@ func TestJournal(t *testing.T) {
 	j := NewJournaled(lc, r, log)
 
 	// Resumed actors are journaled until released.
-	j.Resume(ctx, a, sched.ReleaseSuspend)
-	j.Resume(ctx, b, sched.ReleasePause)
+	j.Resume(ctx, a, "p", sched.ReleaseSuspend)
+	j.Resume(ctx, b, "p", sched.ReleasePause)
 	if got := members(); len(got) != 2 {
 		t.Fatalf("journal = %v, want both actors", got)
 	}
@@ -58,12 +58,12 @@ func TestJournal(t *testing.T) {
 	// A resume that certainly did not start the actor leaves no entry; one
 	// that may have, does.
 	lc.resumeErr = fmt.Errorf("%w: full", sched.ErrCapacity)
-	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "c"}, sched.ReleaseSuspend)
+	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "c"}, "p", sched.ReleaseSuspend)
 	lc.resumeErr = errors.New("deadline exceeded")
-	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "d"}, sched.ReleaseSuspend)
+	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "d"}, "p", sched.ReleaseSuspend)
 	lc.resumeErr = nil
 	// Actors that are never released are not tracked.
-	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "k"}, sched.ReleaseNone)
+	j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "k"}, "p", sched.ReleaseNone)
 	if got := members(); len(got) != 2 {
 		t.Fatalf("journal = %v, want ns/b and ns/d", got)
 	}
@@ -98,7 +98,7 @@ func TestJournalUnavailableHoldsResumes(t *testing.T) {
 	mr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "a"}, sched.ReleaseSuspend)
+	err := j.Resume(ctx, sched.ActorRef{Atespace: "ns", Name: "a"}, "p", sched.ReleaseSuspend)
 	if !errors.Is(err, sched.ErrCapacity) {
 		t.Fatalf("err = %v, want ErrCapacity", err)
 	}
