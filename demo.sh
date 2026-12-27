@@ -10,13 +10,25 @@
 #
 # Set ATEQUEUE_REDIS_URL (e.g. redis://127.0.0.1:6379) to also see recovery
 # from a kill -9.
+#
+# It listens on ports 17443, 17080, 18080 and 19090, or the next free ones.
+# DEMO_API_PORT, DEMO_ROUTER_PORT, DEMO_PORT and DEMO_ADMIN_PORT change them.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-API=127.0.0.1:${DEMO_API_PORT:-17443}
-ROUTER=127.0.0.1:${DEMO_ROUTER_PORT:-17080}
-QUEUE=http://127.0.0.1:${DEMO_PORT:-18080}
-ADMIN=http://127.0.0.1:${DEMO_ADMIN_PORT:-19090}
+# free_port prints the first port from $1 up that nothing listens on.
+free_port() {
+  local port=$1
+  while (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+    port=$((port + 1))
+  done
+  echo "$port"
+}
+
+API=127.0.0.1:$(free_port "${DEMO_API_PORT:-17443}")
+ROUTER=127.0.0.1:$(free_port "${DEMO_ROUTER_PORT:-17080}")
+QUEUE=http://127.0.0.1:$(free_port "${DEMO_PORT:-18080}")
+ADMIN=http://127.0.0.1:$(free_port "${DEMO_ADMIN_PORT:-19090}")
 
 TMP=$(mktemp -d)
 FAKE_PID=
@@ -32,13 +44,16 @@ trap cleanup EXIT
 bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 note() { printf '  %s\n' "$*"; }
 
+# wait_for <url> <pid> <log>: waits until the process serves the URL. If it
+# exits or takes too long, shows its log and gives up.
 wait_for() {
   for _ in $(seq 1 150); do
+    kill -0 "$2" 2>/dev/null || break
     curl -fs -o /dev/null "$1" && return 0
     sleep 0.2
   done
-  echo "timed out waiting for $1; logs are in $TMP" >&2
-  trap - EXIT
+  echo "nothing is serving $1; the end of the log:" >&2
+  tail -n 5 "$3" >&2
   exit 1
 }
 
@@ -48,7 +63,7 @@ start_queue() {
     --router-url "http://$ROUTER" --ateapi-address "$API" --ateapi-insecure \
     >>"$TMP/atequeue.log" 2>&1 &
   QUEUE_PID=$!
-  wait_for "$ADMIN/readyz"
+  wait_for "$ADMIN/readyz" "$QUEUE_PID" "$TMP/atequeue.log"
 }
 
 # events prints what the fake Substrate has done to actors since the last call.
@@ -99,7 +114,7 @@ bin/fakesubstrate -api-listen "$API" -router-listen "$ROUTER" -workers 1 \
   -resume-latency 300ms -work-latency 400ms -release-latency 200ms \
   >"$TMP/fake.log" 2>&1 &
 FAKE_PID=$!
-wait_for "http://$ROUTER/_fake/events"
+wait_for "http://$ROUTER/_fake/events" "$FAKE_PID" "$TMP/fake.log"
 start_queue
 
 bold "1. A request resumes its actor, is delivered, and the actor is suspended"
@@ -164,6 +179,10 @@ if [ -n "${ATEQUEUE_REDIS_URL:-}" ]; then
   events
   note "starting a new atequeue (it waits up to 15s for the dead one's leader lock to expire)"
   start_queue
+  events
+  note "and it serves requests again:"
+  req demo/alice | sed 's/^/    /'
+  quiet
   events
 else
   bold "6. (skipped) Set ATEQUEUE_REDIS_URL to see recovery from kill -9"
