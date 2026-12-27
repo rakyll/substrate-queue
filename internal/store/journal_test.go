@@ -11,7 +11,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 type recLC struct {

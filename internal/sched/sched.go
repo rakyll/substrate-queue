@@ -15,9 +15,9 @@ const (
 	defaultResumeRetryBudget  = 5 * time.Second
 	defaultCapacityBackoffMin = 50 * time.Millisecond
 	defaultCapacityBackoffMax = time.Second
-	defaultReleaseAttempts    = 3
 	retryDelayMin             = 100 * time.Millisecond
 	retryDelayMax             = time.Second
+	releaseRetryMax           = 30 * time.Second
 )
 
 // Scheduler queues requests and runs the workers that serve them.
@@ -157,9 +157,6 @@ func normalize(cfg Config) (Config, error) {
 	}
 	if cfg.CapacityBackoffMax < cfg.CapacityBackoffMin {
 		cfg.CapacityBackoffMax = max(defaultCapacityBackoffMax, cfg.CapacityBackoffMin)
-	}
-	if cfg.ReleaseAttempts <= 0 {
-		cfg.ReleaseAttempts = defaultReleaseAttempts
 	}
 	if len(cfg.Queues) == 0 {
 		return cfg, errors.New("no queues configured")
@@ -899,35 +896,64 @@ func (s *Scheduler) grantLocked(p *worker, a *actor, now time.Time) {
 }
 
 // release takes a off its worker pod and returns it to the scheduler.
+//
+// A release that fails is retried, with backoff, for as long as it takes:
+// the actor still holds its worker pod, so the worker keeps holding the actor
+// rather than move on and resume another one into a pool that has no room
+// for it. The actor is still resumed in the meantime, so a request that
+// arrives for it is delivered straight away, and the release is tried again
+// afterwards. Only shutdown ends the retries; the actor is then left running.
 func (p *worker) release(a *actor) {
 	s, q := p.s, a.q
 	if mode := q.cfg.Release; mode != ReleaseNone {
-		var err error
 		delay := retryDelayMin
-		for attempt := 1; ; attempt++ {
-			err = s.lc.Release(s.ctx, a.ref, mode)
-			if err == nil || attempt >= s.cfg.ReleaseAttempts || !errors.Is(err, ErrRetry) || s.ctx.Err() != nil {
+		for {
+			err := s.lc.Release(s.ctx, a.ref, mode)
+			s.mu.Lock()
+			if err == nil {
+				q.stats.Releases++
+				s.mu.Unlock()
 				break
 			}
-			s.sleep(delay)
-			delay = min(delay*2, retryDelayMax)
-		}
-		if err != nil {
-			// The actor keeps its worker pod until something else suspends it;
-			// the next request for it finds it running.
-			s.log.Error("release failed; actor left running", "actor", a.ref.String(), "queue", q.cfg.Name, "mode", string(mode), "err", err)
-		}
-		s.mu.Lock()
-		if err != nil {
 			q.stats.ReleaseFailures++
-		} else {
-			q.stats.Releases++
+			s.mu.Unlock()
+			if s.ctx.Err() != nil {
+				s.log.Error("release failed; actor left running", "actor", a.ref.String(), "queue", q.cfg.Name, "mode", string(mode), "err", err)
+				break
+			}
+			s.log.Warn("release failed; keeping the actor and retrying", "actor", a.ref.String(), "queue", q.cfg.Name, "mode", string(mode), "retry_in", delay, "err", err)
+			if p.awaitRelease(a, delay) {
+				p.serve(a)
+			}
+			delay = min(delay*2, releaseRetryMax)
 		}
-		s.mu.Unlock()
 	}
 	s.mu.Lock()
 	s.parkLocked(p, a)
 	s.mu.Unlock()
+}
+
+// awaitRelease waits out the delay before a's release is tried again. It
+// returns true early if a has a request to deliver instead.
+func (p *worker) awaitRelease(a *actor, delay time.Duration) bool {
+	s := p.s
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	for {
+		s.mu.Lock()
+		waiting := a.pending.len() > 0 && !s.closed
+		s.mu.Unlock()
+		if waiting {
+			return true
+		}
+		select {
+		case <-a.notify:
+		case <-t.C:
+			return false
+		case <-s.ctx.Done():
+			return false
+		}
+	}
 }
 
 func (s *Scheduler) sleep(d time.Duration) {

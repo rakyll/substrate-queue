@@ -16,7 +16,7 @@ import (
 
 	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 type fakeAPI struct {

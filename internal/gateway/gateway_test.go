@@ -18,9 +18,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/agent-substrate/substrate-queue/internal/config"
-	"github.com/agent-substrate/substrate-queue/internal/sched"
-	"github.com/agent-substrate/substrate-queue/internal/store"
+	"github.com/rakyll/substrate-queue/internal/config"
+	"github.com/rakyll/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/store"
 )
 
 // world is a fake Substrate: a lifecycle and the router in front of actors.

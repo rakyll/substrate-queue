@@ -20,7 +20,7 @@ import (
 
 	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 // Options says how to reach and authenticate to ate-api.

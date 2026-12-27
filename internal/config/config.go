@@ -11,7 +11,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 // DefaultTTL is how long results are kept when the file does not say.

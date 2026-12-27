@@ -19,7 +19,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 // These benchmarks put the gateway between a real client and a real server on

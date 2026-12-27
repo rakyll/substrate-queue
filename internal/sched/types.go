@@ -141,8 +141,6 @@ type Config struct {
 	// resume probes while a queue is out of capacity.
 	CapacityBackoffMin time.Duration
 	CapacityBackoffMax time.Duration
-	// ReleaseAttempts is how often a release failing with ErrRetry is tried.
-	ReleaseAttempts int
 }
 
 // Spec describes a request to queue.

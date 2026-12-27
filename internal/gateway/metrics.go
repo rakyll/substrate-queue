@@ -3,7 +3,7 @@ package gateway
 import (
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 // statsCollector exports the scheduler's per-queue state at scrape time.
@@ -26,7 +26,7 @@ var (
 		{prometheus.NewDesc("atequeue_resume_failures_total", "Resumes that failed for good, failing the actor's queued requests.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.ResumeFailures }},
 		{prometheus.NewDesc("atequeue_capacity_blocks_total", "Resumes that found no free worker pod.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.CapacityBlocks }},
 		{prometheus.NewDesc("atequeue_releases_total", "Actors suspended or paused after service.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.Releases }},
-		{prometheus.NewDesc("atequeue_release_failures_total", "Actors left running because their release failed.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.ReleaseFailures }},
+		{prometheus.NewDesc("atequeue_release_failures_total", "Release attempts that failed; the worker keeps the actor and retries.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.ReleaseFailures }},
 		{prometheus.NewDesc("atequeue_yields_total", "Actors released with requests still queued, to let better-ranked work run.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.Yields }},
 		{prometheus.NewDesc("atequeue_borrows_total", "Activations of the queue's actors on another queue's worker.", queueLabel, nil), func(s sched.QueueStats) uint64 { return s.Borrows }},
 	}

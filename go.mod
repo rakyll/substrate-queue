@@ -1,9 +1,9 @@
-module github.com/agent-substrate/substrate-queue
+module github.com/rakyll/substrate-queue
 
 go 1.27.0
 
 require (
-	github.com/agent-substrate/substrate v0.0.0
+	github.com/agent-substrate/substrate v0.0.0-20260918213005-c7a1be177d0f
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/prometheus/client_golang v1.24.0
 	github.com/redis/go-redis/v9 v9.24.1
@@ -26,5 +26,3 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720211330-0afa2a65878a // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/agent-substrate/substrate => ../substrate

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/sched"
 )
 
 // State is where a durable request is in its life.

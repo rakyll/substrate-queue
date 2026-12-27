@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agent-substrate/substrate-queue/internal/config"
-	"github.com/agent-substrate/substrate-queue/internal/gateway"
-	"github.com/agent-substrate/substrate-queue/internal/sched"
-	"github.com/agent-substrate/substrate-queue/internal/store"
-	"github.com/agent-substrate/substrate-queue/internal/substrate"
+	"github.com/rakyll/substrate-queue/internal/config"
+	"github.com/rakyll/substrate-queue/internal/gateway"
+	"github.com/rakyll/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/store"
+	"github.com/rakyll/substrate-queue/internal/substrate"
 )
 
 func main() {

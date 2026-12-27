@@ -1,3 +1,5 @@
+github.com/agent-substrate/substrate v0.0.0-20260918213005-c7a1be177d0f h1:XIFM28p44if092LAcA7tRL3Vi0U28V4BRgLyFNObC9c=
+github.com/agent-substrate/substrate v0.0.0-20260918213005-c7a1be177d0f/go.mod h1:pWnhZpFkHq9VjF2OxsqEbryLnnUYmohhC62bFoindCM=
 github.com/alicebob/miniredis/v2 v2.41.0 h1:LnpAh9DPc7EVkpykUnub2L+yPnZF1INHaNvdCMJSmqI=
 github.com/alicebob/miniredis/v2 v2.41.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=

@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/substrate-queue/internal/sched"
-	"github.com/agent-substrate/substrate-queue/internal/store"
+	"github.com/rakyll/substrate-queue/internal/sched"
+	"github.com/rakyll/substrate-queue/internal/store"
 )
 
 const (
