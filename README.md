@@ -66,7 +66,7 @@ Responses carry `ate-queue` and `ate-queue-wait-ms`. The status is the actor's, 
 | Status | gRPC status | When |
 | --- | --- | --- |
 | `404` | `NOT_FOUND` | bad actor reference, unknown queue, or no such actor |
-| `409` | `ABORTED` | the actor has requests waiting in a different queue |
+| `409` | `ABORTED` | the actor is waiting, running or being suspended in a different queue |
 | `429` | `RESOURCE_EXHAUSTED` | queue full |
 | `503` | `UNAVAILABLE` | the actor could not be resumed, or atequeue is shutting down |
 | `504` | `DEADLINE_EXCEEDED` | waited too long |
@@ -82,17 +82,45 @@ gRPC clients connect to the same port, in cleartext or over TLS, and set the hea
 
 ## Scheduling
 
-Each queue has an ordering policy and runs on a Substrate `WorkerPool`. atequeue keeps as many actors resumed on a pool as its active workers can hold. It reads that number from Substrate once a minute, so it takes up to a minute to notice that a pool has scaled.
+Each queue has an ordering policy and runs on a Substrate `WorkerPool`. atequeue schedules actors, not single requests: an actor ranks as high as the best request waiting for it.
 
-- When the pool has room, atequeue takes the actor with the best-ranked request, resumes it, and delivers its requests one at a time. It suspends the actor when no requests are left or another actor's request in the queue ranks higher.
-- Queues on the same pool share it evenly. Room goes to the waiting queue with the fewest actors running, and a queue that has more than its share gives some back at the next request boundary. A queue on its own can use the whole pool.
-- Queues on different pools do not affect each other.
-- When Substrate has no free worker for an actor, requests keep their place and the queue retries with backoff (50ms to 1s).
+**Order within a queue**
 
 | Policy | Order |
 | --- | --- |
 | `fifo` (default) | arrival |
 | `priority` | highest `ate-queue-priority` first, then arrival |
+
+- A request's rank is fixed when it arrives. It does not rise with waiting, and deadlines do not affect it.
+- Priorities outside 0 to 9 are clamped. They only count within a queue, never between queues.
+
+**Joining and leaving a queue**
+
+- A queue that already holds `maxDepth` waiting requests answers new ones with `429`, whatever their priority. Requests being served do not count.
+- An actor belongs to one queue at a time, from its first request until it is suspended. Requests for it in another queue get `409`.
+- A request leaves the queue when its client disconnects, or with `504` after the shortest of `maxWait`, `ate-queue-timeout` and the gRPC deadline. Time spent resuming the actor counts as waiting.
+- A request that has to wait gets `429` if there is no room to keep its body (`--max-spool`).
+
+**Running an actor**
+
+- When its pool has room, a queue's best-ranked actor is resumed and gets its requests one at a time, best first.
+- A running actor is never interrupted. Between requests, it gives up its place if another actor in its queue has a higher-ranked request, or if another queue is due a turn (see below). Each resume serves at least one request, unless they have all left the queue.
+- An actor that gives up its place is suspended, and its remaining requests keep their rank.
+- An actor with no requests left is suspended right away.
+
+**Sharing a pool**
+
+- A pool runs as many actors as its active workers can hold. atequeue reads that number from Substrate once a minute. When a pool shrinks, no running actor is stopped: each keeps its place until it is done or gives it up.
+- Free room goes to the waiting queue with the fewest actors running. On a tie, it goes to the queue that has gone longest without starting one.
+- A queue gives up a place, between requests, to a waiting queue that has nothing running or at least two fewer actors running.
+- A queue can use the whole pool while the others have nothing waiting. Queues on different pools do not affect each other.
+
+**When Substrate says no**
+
+- **No free worker, or ate-api is unreachable:** requests keep their place. The queue stops resuming actors, except for one attempt at a time after a pause that grows from 50ms to 1s, until one succeeds.
+- **Actor busy changing state:** the resume is retried for about 5 seconds.
+- **Any other resume error:** every request waiting for that actor fails, with `404` if it does not exist, `504` if the resume took too long, and `503` otherwise.
+- **Failed suspend:** it is retried until it succeeds, up to 30s apart. The actor keeps its place on the pool, and is still sent new requests meanwhile.
 
 ## Configuration
 
@@ -130,7 +158,7 @@ The admin port (`:9090`) serves `/healthz`, `/readyz`, `/statusz` (JSON) and `/m
 - **No authentication.** Anyone who can reach atequeue can use any queue and any priority. Put it behind whatever authenticates callers today.
 - **Redundancy requires Redis.** Only one instance serves requests at a time. With Redis, others can stand by and take over when it stops, or 15s after it crashes. Without Redis, run only one instance.
 - **One request at a time per actor.** An open stream keeps its actor resumed and its place on the pool taken, and other requests for that actor wait behind it.
-- **One queue at a time per actor.** A request for an actor that has requests waiting in a different queue gets `409`.
+- **One queue at a time per actor.** A request for an actor that is waiting, running or being suspended in a different queue gets `409`.
 - **Priority is strict.** A steady stream of high-priority requests can hold a low-priority one back until it times out, or forever if there is no `maxWait`.
 - **Pools are shared evenly only.** There are no weights, and a queue cannot reserve part of a pool. Give it a pool of its own instead.
 - **Ordering is approximate when a pool is fuller than it looks.** If actors that atequeue does not manage run on the same pool, or an actor needs more CPU or memory than a worker has left, resumes are refused and retried, and the best-ranked actor may not go first.
